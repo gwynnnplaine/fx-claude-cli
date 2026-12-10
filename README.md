@@ -1,6 +1,6 @@
-# pi-claude-cli
+# fx-claude-cli
 
-Use your Claude Pro or Max subscription in [pi](https://github.com/earendil-works/pi). The official Claude Code CLI does the login and talks to the model. pi keeps everything else: the prompt, the tools, the conversation and compaction.
+Use your Claude Pro or Max subscription in [fx](https://fx.sh) (through a local Messages API server, see [Serving other clients](#serving-other-clients)) and in [pi](https://github.com/earendil-works/pi). The official Claude Code CLI does the login and talks to the model. The agent keeps everything else: the prompt, the tools, the conversation and compaction.
 
 ```mermaid
 flowchart LR
@@ -14,7 +14,10 @@ flowchart LR
     provider -- "text, thinking, tool calls" --> pi
 ```
 
-A fork of [`agustinsacco/pi-claude-cli`](https://github.com/agustinsacco/pi-claude-cli), rewritten on Effect 4 with one execution path. It borrows ideas from pi's own [`pi-claude-code`](https://github.com/earendil-works/pi-claude-code).
+> [!NOTE]
+> **AI-maintained.** This fork is written and maintained by AI coding agents (Claude, through [pi](https://github.com/earendil-works/pi)), with a human reviewing and deciding. Read the code, and run the tests, before you trust it.
+
+A fork of [`dmmulroy/pi-claude-cli`](https://github.com/dmmulroy/pi-claude-cli), itself a fork of [`agustinsacco/pi-claude-cli`](https://github.com/agustinsacco/pi-claude-cli), rewritten on Effect 4 with one execution path. It borrows ideas from pi's own [`pi-claude-code`](https://github.com/earendil-works/pi-claude-code).
 
 ## Quick start
 
@@ -189,6 +192,41 @@ on(limit status says "usage credits")
 ```
 
 The charged call is already paid for; the guard stops pi's agent loop from making more. Anthropic refusing to serve a request on plan limits is reported the same way.
+
+## Serving other clients
+
+`vp run messages-server [port]` serves the same episodes as an Anthropic
+Messages API on `http://127.0.0.1:7878/v1` (`POST /v1/messages`,
+`GET /v1/models`), for agents that are not pi. Tool calls, held processes,
+history import and signed thinking work as they do for pi; a conversation is
+keyed by its system prompt and first message. The server asks for no key, and
+listens on loopback only. For [fx](https://fx.sh):
+
+```json
+{
+  "provider": "claude",
+  "providers": {
+    "claude": {
+      "protocol": "anthropic-messages",
+      "base_url": "http://127.0.0.1:7878/v1",
+      "auth": { "type": "none" },
+      "fetch_models": true,
+      "model_defaults": {
+        "context_window": 200000,
+        "max_output_tokens": 32000,
+        "supports_tool_use": true,
+        "supports_vision": true,
+        "reasoning_efforts": {
+          "low": { "output_config": { "effort": "low" } },
+          "medium": { "output_config": { "effort": "medium" } },
+          "high": { "output_config": { "effort": "high" } }
+        }
+      }
+    }
+  },
+  "models": { "claude": "claude-sonnet-5" }
+}
+```
 
 ## Configuration
 
