@@ -37,6 +37,17 @@ export type CatalogueModel = Pick<
 };
 
 /** One model as the provider registers it with pi. */
+/** The provider's id: pi's provider and api, and the `api` its messages carry. */
+export const PROVIDER_ID = "pi-claude-cli";
+
+/** One of the provider's models as pi's model list holds it. */
+export const piModel = (model: ProviderModel): Model<Api> => ({
+  ...model,
+  api: PROVIDER_ID,
+  provider: PROVIDER_ID,
+  baseUrl: PROVIDER_ID,
+});
+
 export interface ProviderModel {
   id: string;
   name: string;

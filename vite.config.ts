@@ -37,6 +37,8 @@ export default defineConfig({
         "src/cli-tool-result.ts",
         "src/cli-update.ts",
         "src/event-bridge.ts",
+        "src/http/messages-reply.ts",
+        "src/http/messages-request.ts",
         "src/model-refresh.ts",
         "src/overflow.ts",
         "src/pi-context.ts",

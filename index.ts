@@ -21,7 +21,7 @@ import {
 import { registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { getBuiltinModels as getModels } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { builtinProviderModels, type ProviderModel } from "./src/account-models.ts";
+import { builtinProviderModels, PROVIDER_ID, piModel } from "./src/account-models.ts";
 import {
   type CliAuthStatusCache,
   createCliAuthStatusCache,
@@ -54,19 +54,9 @@ import { rewriteOverflowMessage } from "./src/overflow.ts";
 import type { ProviderRuntime } from "./src/provider-runtime.ts";
 import { endStreamWithError } from "./src/terminal-event.ts";
 
-const PROVIDER_ID = "pi-claude-cli";
-
 /** What pi's `/login` says for this provider: the CLI owns the login. */
 const LOGIN_HINT =
   "Claude Code manages its own login. Run `claude auth login` in a terminal; pi-claude-cli uses it automatically. `/pi-claude-cli-status` shows what it finds.";
-
-/** One of the provider's models as pi's model list holds it. */
-const piModel = (model: ProviderModel): Model<Api> => ({
-  ...model,
-  api: PROVIDER_ID,
-  provider: PROVIDER_ID,
-  baseUrl: PROVIDER_ID,
-});
 
 type StartEpisode = ProviderRuntime["startEpisode"];
 
