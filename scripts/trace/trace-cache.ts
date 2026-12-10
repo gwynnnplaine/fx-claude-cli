@@ -9,10 +9,10 @@
  * under that, the cache was missed, and comparing the two layouts shows the
  * first message that differed.
  *
- * The conversation is the pi session: requests of one process, then those
- * of the next process the session got (a fresh process imports pi's history
+ * The conversation is the client's: requests of one process, then those
+ * of the next process the conversation got (a fresh process imports its history
  * and should read the same prefix). An episode links the process it used,
- * which is how a process is tied to its session.
+ * which is how a process is tied to its conversation.
  *
  * Pure.
  */
@@ -25,7 +25,7 @@ export interface CacheRequest {
   readonly span: TraceSpan;
   /** The `ClaudeProcess` span the request ran under. */
   readonly process: string;
-  readonly piSession: Option.Option<string>;
+  readonly conversation: Option.Option<string>;
   readonly atMs: number;
   readonly cacheRead: number;
   readonly cacheWrite: number;
@@ -43,7 +43,7 @@ export type CacheBreakChange = "system" | "tools" | "model" | "thinking";
 
 /** A request that read much less from the cache than the one before it left there. */
 export interface CacheBreak {
-  /** `within` one process, or `across` to the session's next process. */
+  /** `within` one process, or `across` to the conversation's next process. */
   readonly kind: "within" | "across";
   readonly request: CacheRequest;
   readonly previous: CacheRequest;
@@ -89,12 +89,12 @@ const numberAttribute = (span: TraceSpan, key: string): number => {
 const textAttribute = (span: TraceSpan, key: string): string =>
   Option.getOrElse(readTraceAttribute(span, key), () => "");
 
-/** The pi session of each process, from the episodes that link it. */
+/** The conversation of each process, from the episodes that link it. */
 const sessionsOfProcesses = (model: TraceModel): ReadonlyMap<string, string> => {
   const sessions = new Map<string, string>();
   for (const span of model.spans) {
     if (span.name !== "episode") continue;
-    const session = readTraceAttribute(span, "piSession");
+    const session = readTraceAttribute(span, "conversation");
     if (Option.isNone(session) || session.value === "none") continue;
     for (const link of span.links)
       if (!sessions.has(link.spanId)) sessions.set(link.spanId, session.value);
@@ -118,7 +118,7 @@ export const cacheRequests = (model: TraceModel): ReadonlyArray<CacheRequest> =>
       return {
         span,
         process,
-        piSession: Option.fromUndefinedOr(sessions.get(process)),
+        conversation: Option.fromUndefinedOr(sessions.get(process)),
         atMs: Option.match(span.end, { onNone: () => span.startMs, onSome: (end) => end.endMs }),
         cacheRead: numberAttribute(span, "usage.cacheRead"),
         cacheWrite: numberAttribute(span, "usage.cacheWrite"),
@@ -148,9 +148,9 @@ export const traceCacheReport = (
   options: CacheReportOptions = DEFAULT_CACHE_REPORT_OPTIONS,
 ): CacheReport => {
   const requests = cacheRequests(model);
-  /** The conversation a request belongs to: its pi session, else its process. */
+  /** The conversation a request belongs to: its conversation key, else its process. */
   const conversation = (request: CacheRequest) =>
-    Option.getOrElse(request.piSession, () => `process:${request.process}`);
+    Option.getOrElse(request.conversation, () => `process:${request.process}`);
   const latest = new Map<string, CacheRequest>();
   const breaks: Array<CacheBreak> = [];
   for (const request of requests) {

@@ -8,14 +8,14 @@ import {
 describe("the CLI's child-only environment", () => {
   const env = launchEnvironment("3600000");
 
-  it("leaves retries to pi", () => {
+  it("leaves retries to the client", () => {
     expect(env.CLAUDE_CODE_MAX_RETRIES).toBe("0");
     // Present and undefined: the spawner removes an inherited value.
     expect("CLAUDE_CODE_RETRY_WATCHDOG" in env).toBe(true);
     expect(env.CLAUDE_CODE_RETRY_WATCHDOG).toBeUndefined();
   });
 
-  it("leaves compaction to pi", () => {
+  it("leaves compaction to the client", () => {
     expect(env.DISABLE_AUTO_COMPACT).toBe("1");
     expect(env.DISABLE_COMPACT).toBe("1");
   });
@@ -54,7 +54,7 @@ describe("the CLI's child-only environment", () => {
     expect(kept).toEqual({ PATH: "/bin" });
   });
 
-  it("keeps the CLI's own additions out of pi's requests", () => {
+  it("keeps the CLI's own additions out of the client's requests", () => {
     expect(env.CLAUDE_CODE_TOTAL_TOKENS_REMINDER).toBe("off");
     expect("CLAUDE_CODE_EXTRA_BODY" in env).toBe(true);
     expect(env.CLAUDE_CODE_EXTRA_BODY).toBeUndefined();
@@ -62,12 +62,12 @@ describe("the CLI's child-only environment", () => {
 
   it("turns off the silent-turn reminder, which a history import cannot replay", () => {
     // The reminder is a mid-conversation system message only the warm CLI
-    // holds; a fresh process importing pi's history lacks it, so its request
+    // holds; a fresh process importing the client's history lacks it, so its request
     // differs from that message on and the prompt cache is missed.
     expect(env.CLAUDE_CODE_SILENT_TURN_REMINDER).toBe("0");
   });
 
-  it("lifts the CLI's tool output limit, so pi's results reach the model whole", () => {
+  it("lifts the CLI's tool output limit, so the client's results reach the model whole", () => {
     // Past the limit the CLI replaces a result with a pointer to a file the
     // model cannot read, and a history import, which sends the whole result,
     // misses the prompt cache from there. Nine digits is the most it takes.

@@ -1,20 +1,12 @@
 /**
- * The provider's model list, generated from what the Claude account offers.
+ * The models the Claude account offers, as `GET /v1/models` lists them.
  *
  * Claude Code reports the account's models in the response to an
  * `initialize` control request (`models[]`: a picker value, the id it
- * resolves to and a display name). That list is joined with pi's Anthropic
- * catalogue, which owns everything pi needs and the CLI does not report:
- * context window, output limit, cost and thinking levels.
+ * resolves to and a display name); `src/model-probe.ts` asks for it.
  *
- * Pure and free of Effect imports: `index.ts` loads this at pi start. When
- * the CLI is asked again and what a new answer may change is
- * `src/model-refresh.ts`; the probe that asks it lives in
- * `src/model-probe.ts` and is loaded only when a refresh actually needs it.
+ * Pure.
  */
-
-import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
-import { cliThinkingLevelMap } from "./thinking-config.ts";
 
 /** One entry of `models[]` in the CLI's `initialize` response. */
 export interface CliAccountModel {
@@ -27,45 +19,10 @@ export interface CliAccountModel {
   readonly supportsAdaptiveThinking?: boolean | undefined;
 }
 
-/** A model of pi's Anthropic catalogue, as far as this module reads it. */
-export type CatalogueModel = Pick<
-  Model<Api>,
-  "id" | "name" | "reasoning" | "input" | "cost" | "contextWindow" | "maxTokens"
-> & {
-  readonly thinkingLevelMap?: ThinkingLevelMap | null;
-  readonly compat?: { forceAdaptiveThinking?: boolean } | null;
-};
-
-/** One model as the provider registers it with pi. */
-/** The provider's id: pi's provider and api, and the `api` its messages carry. */
-export const PROVIDER_ID = "pi-claude-cli";
-
-/** One of the provider's models as pi's model list holds it. */
-export const piModel = (model: ProviderModel): Model<Api> => ({
-  ...model,
-  api: PROVIDER_ID,
-  provider: PROVIDER_ID,
-  baseUrl: PROVIDER_ID,
-});
-
-export interface ProviderModel {
-  id: string;
-  name: string;
-  reasoning: boolean;
-  input: ("text" | "image")[];
-  cost: Model<Api>["cost"];
-  contextWindow: number;
-  maxTokens: number;
-  thinkingLevelMap?: ThinkingLevelMap;
-}
-
 /** Claude Code's context-window marker on a model id: `claude-fable-5-1[1m]`. */
 const CONTEXT_MARKER = /\[([^\]]*)\]$/;
-/** A dated snapshot suffix: `claude-haiku-4-5-20251001`. */
-const SNAPSHOT_DATE = /-\d{8}$/;
 
 const withoutContextMarker = (id: string): string => id.replace(CONTEXT_MARKER, "");
-const withoutSnapshotDate = (id: string): string => id.replace(SNAPSHOT_DATE, "");
 
 /** The model id one picker entry stands for, or undefined for a bare alias. */
 function accountModelId(model: CliAccountModel): string | undefined {
@@ -74,7 +31,7 @@ function accountModelId(model: CliAccountModel): string | undefined {
 }
 
 /** The distinct model ids the account offers, in the CLI's order. */
-export function accountModelIds(account: ReadonlyArray<CliAccountModel>): string[] {
+function accountModelIds(account: ReadonlyArray<CliAccountModel>): string[] {
   const ids = new Set<string>();
   for (const model of account) {
     const id = accountModelId(model);
@@ -83,129 +40,19 @@ export function accountModelIds(account: ReadonlyArray<CliAccountModel>): string
   return [...ids];
 }
 
-/** pi's catalogue entry in the shape the provider registers. */
-function fromCatalogue(model: CatalogueModel): ProviderModel {
-  const thinkingLevelMap = cliThinkingLevelMap(model);
-  return {
-    id: model.id,
-    name: model.name,
-    reasoning: model.reasoning,
-    input: [...model.input],
-    cost: model.cost,
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
-    // pi's own per-model map, less `minimal` on adaptive models (it would
-    // send what `low` sends), so the selector offers only levels the model
-    // has, and each maps to the effort pi uses.
-    ...(thinkingLevelMap === undefined ? {} : { thinkingLevelMap }),
-  };
+/** One model of the account, as the Models API lists it. */
+export interface AccountModel {
+  readonly id: string;
+  readonly displayName: string;
 }
 
-/** Every model of pi's catalogue: the list used when the account's is unknown. */
-export function builtinProviderModels(catalogue: ReadonlyArray<CatalogueModel>): ProviderModel[] {
-  return catalogue.map(fromCatalogue);
-}
-
-const SUBSCRIPTION_COST: Model<Api>["cost"] = {
-  input: 0,
-  output: 0,
-  cacheRead: 0,
-  cacheWrite: 0,
-};
-
-/**
- * A model the account offers and pi's catalogue does not know yet. Limits
- * are the conservative ones every current Claude model meets; the entry is
- * replaced by pi's own as soon as its catalogue lists the model.
- */
-function unknownToCatalogue(id: string, entry: CliAccountModel): ProviderModel {
-  const marker = CONTEXT_MARKER.exec(entry.resolvedModel ?? entry.value)?.[1];
-  const isAlias = withoutContextMarker(entry.value) !== id;
-  return {
-    id,
-    name: isAlias || entry.displayName === undefined ? id : entry.displayName,
-    reasoning: entry.supportsEffort === true || entry.supportsAdaptiveThinking === true,
-    input: ["text", "image"],
-    cost: SUBSCRIPTION_COST,
-    contextWindow: marker?.toLowerCase() === "1m" ? 1_000_000 : 200_000,
-    maxTokens: 32_000,
-  };
-}
-
-/**
- * The provider's models for an account: every catalogue model the account
- * offers, in catalogue order, then the account's models pi does not know.
- *
- * A catalogue model matches an account model when the ids are equal apart
- * from a snapshot date, so an account that reports `claude-haiku-4-5-20251001`
- * keeps pi's `claude-haiku-4-5` as well.
- *
- * @returns undefined when the account list names no model, so the caller
- *   keeps the list it had.
- */
-export function providerModelsForAccount(
-  catalogue: ReadonlyArray<CatalogueModel>,
+/** The account's models, one per model id, in the CLI's order. */
+export function accountModels(
   account: ReadonlyArray<CliAccountModel>,
-): ProviderModel[] | undefined {
-  const ids = accountModelIds(account);
-  if (ids.length === 0) return undefined;
-  const offered = new Set(ids.map(withoutSnapshotDate));
-  const known = catalogue.filter((model) => offered.has(withoutSnapshotDate(model.id)));
-  const knownFamilies = new Set(known.map((model) => withoutSnapshotDate(model.id)));
-  const unknown = ids
-    .filter((id) => !knownFamilies.has(withoutSnapshotDate(id)))
-    .map((id) => {
-      const entry = account.find((model) => accountModelId(model) === id);
-      return unknownToCatalogue(id, entry ?? { value: id });
-    });
-  return [...known.map(fromCatalogue), ...unknown];
-}
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const isModelInput = (value: unknown): value is ("text" | "image")[] =>
-  Array.isArray(value) && value.every((each) => each === "text" || each === "image");
-
-const isModelCost = (value: unknown): value is Model<Api>["cost"] =>
-  isRecord(value) &&
-  ["input", "output", "cacheRead", "cacheWrite"].every((key) => typeof value[key] === "number");
-
-/** A persisted model pi's catalogue does not list, if it is still complete. */
-function fromStored(stored: unknown): ProviderModel | undefined {
-  if (!isRecord(stored)) return undefined;
-  const { id, name, reasoning, input, cost, contextWindow, maxTokens } = stored;
-  if (
-    typeof id !== "string" ||
-    typeof name !== "string" ||
-    typeof reasoning !== "boolean" ||
-    !isModelInput(input) ||
-    !isModelCost(cost) ||
-    typeof contextWindow !== "number" ||
-    typeof maxTokens !== "number"
-  )
-    return undefined;
-  return { id, name, reasoning, input, cost, contextWindow, maxTokens };
-}
-
-/**
- * The account's models as persisted by an earlier refresh. Only the ids are
- * trusted: each one is looked up in today's catalogue, so a pi update that
- * changes a model's limits or cost applies to a cached list too.
- *
- * @returns undefined when nothing usable is stored.
- */
-export function providerModelsFromStore(
-  catalogue: ReadonlyArray<CatalogueModel>,
-  stored: { readonly models: ReadonlyArray<unknown> } | undefined,
-): ProviderModel[] | undefined {
-  if (stored === undefined) return undefined;
-  const byId = new Map(catalogue.map((model) => [model.id, model]));
-  const models = stored.models.flatMap((entry) => {
-    const id = isRecord(entry) ? entry.id : undefined;
-    const current = typeof id === "string" ? byId.get(id) : undefined;
-    const model = current === undefined ? fromStored(entry) : fromCatalogue(current);
-    return model === undefined ? [] : [model];
+): ReadonlyArray<AccountModel> {
+  return accountModelIds(account).map((id) => {
+    const entry = account.find((model) => accountModelId(model) === id);
+    const isAlias = entry === undefined || withoutContextMarker(entry.value) !== id;
+    return { id, displayName: isAlias || entry.displayName === undefined ? id : entry.displayName };
   });
-  return models.length > 0 ? models : undefined;
 }

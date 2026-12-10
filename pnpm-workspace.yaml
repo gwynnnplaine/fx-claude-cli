@@ -5,7 +5,3 @@ peerDependencyRules:
     - vite
   allowedVersions:
     vite: "*"
-# Build scripts of pi's own dependencies; none is needed for development.
-allowBuilds:
-  "@google/genai": false
-  protobufjs: false

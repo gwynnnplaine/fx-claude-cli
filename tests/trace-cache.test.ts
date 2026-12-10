@@ -5,7 +5,7 @@ import { foldTraceRecords, parseTraceRecords } from "../scripts/trace/trace-mode
 let spanSeq = 0;
 const record = (fields: Record<string, unknown>) => JSON.stringify({ traceId: "t", ...fields });
 
-/** A process span, its requests, and the episode that links it to a pi session. */
+/** A process span, its requests, and the episode that links it to a conversation. */
 const process = (
   session: string,
   requests: ReadonlyArray<{
@@ -38,7 +38,7 @@ const process = (
       durMs: 1,
       status: "ok",
       error: null,
-      attributes: { piSession: session },
+      attributes: { conversation: session },
       links: [{ traceId: "t", spanId: processId }],
     }),
     ...requests.map((request, index) =>

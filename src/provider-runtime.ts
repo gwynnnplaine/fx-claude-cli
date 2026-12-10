@@ -1,44 +1,31 @@
 /**
- * The provider's Effect runtime and its boundary with pi.
+ * The server's Effect runtime and its boundary with the HTTP server.
  *
- * One runtime belongs to one extension instance. It is built on the first
- * model call, because pi needs its stream back synchronously and loading
- * Effect costs every pi start about 135 ms otherwise, and it is disposed on
- * `session_shutdown`, which ends every CLI process and lets print mode exit.
+ * One runtime serves every request. It is built on the first request and
+ * disposed when the server stops, which ends every CLI process.
  *
- * `startEpisode` is the only place a pi stream is ended. The episode runs as
- * one fiber; pi's abort signal interrupts it; and its single exit becomes
- * exactly one of `done`, `error` or `aborted`. That holds when the runtime
- * itself fails to build, in which case the episode never starts.
+ * `serve` runs one episode as one fiber; the client going away interrupts
+ * it; and its single exit becomes exactly one `EpisodeOutcome`. That holds
+ * when the runtime itself fails to build, in which case the episode never
+ * starts.
  */
 
-import type { Api, AssistantMessageEventStream, Model } from "@earendil-works/pi-ai";
-import {
-  Cause,
-  ConfigProvider,
-  type Crypto,
-  Effect,
-  Exit,
-  Layer,
-  ManagedRuntime,
-  Option,
-} from "effect";
+import { Cause, type Crypto, Effect, Exit, Layer, ManagedRuntime, Option } from "effect";
+import { type ApiError, apiErrorOf } from "./api-error.ts";
 import { claudeCliLayerWithoutDependencies } from "./claude-cli.ts";
 import {
   ClaudeProcessPool,
   claudeProcessPoolLayerWithoutDependencies,
 } from "./claude-process-pool.ts";
-import { type EpisodeEnd, type EpisodeInput, type EpisodeOptions, runEpisode } from "./episode.ts";
-import { createEventBridge, type EventBridge } from "./event-bridge.ts";
+import { runEpisode } from "./episode.ts";
+import type { EpisodeError } from "./errors.ts";
+import type { MessagesCall } from "./messages.ts";
 import { nodeChildProcessSpawnerLayer, nodeCryptoLayer } from "./node-platform.ts";
-import { providerEnv } from "./provider-env.ts";
-import { piContext } from "./pi-context.ts";
 import { ProviderConfig, providerConfigLayer } from "./provider-config.ts";
+import { createReply, type MessagesStreamEvent, type ReplyMessage } from "./reply.ts";
 import { RuntimeDirectory, runtimeDirectoryLayer } from "./runtime-directory.ts";
-import { endStreamWithDone, endStreamWithError } from "./terminal-event.ts";
 import { createToolNameMap } from "./tool-mapping.ts";
 import { tracingLayer } from "./tracing.ts";
-import { describeUsageCreditsRejection } from "./usage-credits.ts";
 
 /** The services an episode runs on. */
 export type ProviderServices =
@@ -47,25 +34,28 @@ export type ProviderServices =
   | ClaudeProcessPool
   | Crypto.Crypto;
 
-/** The provider as pi's extension entry point sees it: no Effect types. */
+/** How one request ended. */
+export type EpisodeOutcome =
+  /** The reply ended; for a request without `stream`, this is it. */
+  | { readonly _tag: "Completed"; readonly message: ReplyMessage }
+  | { readonly _tag: "Failed"; readonly error: ApiError }
+  /** The client went away; nothing more is sent. */
+  | { readonly _tag: "Aborted" };
+
+/** The runtime as the HTTP server sees it: no Effect types. */
 export interface ProviderRuntime {
   /**
-   * Serve one pi model call on `piStream`, which receives the streamed
-   * events and exactly one terminal event.
+   * Serve one request. `emit` receives the reply's events as they come, the
+   * closing ones included; aborting `signal` interrupts the episode.
+   *
+   * @param messageId - The reply's id when the CLI streams none.
    */
-  readonly startEpisode: (
-    piStream: AssistantMessageEventStream,
-    model: Model<Api>,
-    context: EpisodeInput["context"],
-    options: EpisodeOptions | undefined,
-  ) => void;
-  /** Retire every parked CLI process; pi's history was replaced or rewritten. */
-  readonly retireParkedProcesses: () => Promise<void>;
-  /**
-   * Retire the process parked for one pi session, which pi has disposed;
-   * every parked process when pi names no session.
-   */
-  readonly retireSession: (piSessionId: string | undefined) => Promise<void>;
+  readonly serve: (
+    call: MessagesCall,
+    messageId: string,
+    emit: (events: ReadonlyArray<MessagesStreamEvent>) => void,
+    signal: AbortSignal,
+  ) => Promise<EpisodeOutcome>;
   /** End every CLI process and release the runtime. It cannot be used again. */
   readonly dispose: () => Promise<void>;
 }
@@ -77,7 +67,6 @@ const buildSpanLayer = Layer.effectDiscard(
     const config = yield* ProviderConfig;
     yield* Effect.annotateCurrentSpan({
       runtimeDirectory: directory.available ? "ready" : "unavailable",
-      toolBridge: "inband",
       relay: config.relay,
       traceWire: config.traceWireDetail,
     });
@@ -85,8 +74,8 @@ const buildSpanLayer = Layer.effectDiscard(
 );
 
 /**
- * Every provider service over the real CLI and file system, with one
- * `ProviderConfig` for all of them: scenarios and benchmarks pass their own.
+ * Every service over the real CLI and file system, with one `ProviderConfig`
+ * for all of them: scenarios and benchmarks pass their own.
  */
 export const providerLayerWith = (configLayer: Layer.Layer<ProviderConfig>) => {
   const config = Layer.fresh(configLayer);
@@ -104,91 +93,56 @@ export const providerLayerWith = (configLayer: Layer.Layer<ProviderConfig>) => {
   );
 };
 
-/** Every provider service over the real CLI, file system and environment. */
+/** Every service over the real CLI, file system and environment. */
 export const providerLayer = providerLayerWith(providerConfigLayer);
 
-/** The error text of a failed episode, as the failure states it. */
-const causeMessage = (cause: Cause.Cause<unknown>): string => {
-  const error = Cause.findErrorOption(cause);
-  if (Option.isSome(error)) {
-    const value = error.value;
-    if (value instanceof Error && value.message.length > 0) return value.message;
-  }
-  return Cause.pretty(cause);
+/** A failure the episode does not expect (a defect, or a runtime that did not build). */
+const defectError = (cause: Cause.Cause<unknown>): ApiError => ({
+  status: 500,
+  type: "api_error",
+  message: `fx-claude-cli failed to serve the request: ${Cause.pretty(cause)}`,
+  shouldRetry: false,
+});
+
+const outcomeOf = (exit: Exit.Exit<ReplyMessage, EpisodeError>): EpisodeOutcome => {
+  if (Exit.isSuccess(exit)) return { _tag: "Completed", message: exit.value };
+  if (Cause.hasInterruptsOnly(exit.cause)) return { _tag: "Aborted" };
+  const error = Cause.findErrorOption(exit.cause);
+  return {
+    _tag: "Failed",
+    error: Option.isSome(error) ? apiErrorOf(error.value) : defectError(exit.cause),
+  };
 };
 
 /**
- * The message pi shows for a failed episode. Anthropic's refusal to serve a
- * request on plan limits is rewritten into a billing error pi does not retry.
- */
-const failureMessage = (cause: Cause.Cause<unknown>): string => {
-  const message = causeMessage(cause);
-  return describeUsageCreditsRejection(message) ?? message;
-};
-
-/** Turn an episode's exit into the stream's one terminal event. */
-const pushTerminalEvent = (
-  piStream: AssistantMessageEventStream,
-  bridge: EventBridge,
-  exit: Exit.Exit<EpisodeEnd, unknown>,
-): void => {
-  const output = bridge.getOutput();
-  if (Exit.isSuccess(exit)) return endStreamWithDone(piStream, output, exit.value.stopReason);
-  if (Cause.hasInterruptsOnly(exit.cause))
-    return endStreamWithError(piStream, output, "aborted", "Request aborted");
-  return endStreamWithError(piStream, output, "error", failureMessage(exit.cause));
-};
-
-/**
- * Start a runtime over `layer`. The layer is built on the first episode; if
- * it fails, every episode ends with that failure as its `error` event.
+ * Start a runtime over `layer`. The layer is built on the first request; if
+ * it fails, every request fails with that failure as a 500.
  */
 export const startProviderRuntime = <E>(
   layer: Layer.Layer<ProviderServices, E> = providerLayer,
 ): ProviderRuntime => {
-  // Effect's `Config` reads the settings pi resolved for the provider, over
-  // the process environment (`provider-env.ts`).
-  const runtime = ManagedRuntime.make(
-    layer.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(providerEnv())))),
-  );
-  const retireParked = Effect.gen(function* () {
-    const pool = yield* ClaudeProcessPool;
-    yield* pool.retireAll("shutdown");
-  });
-  const retireParkedSession = (piSessionId: string) =>
-    Effect.gen(function* () {
-      const pool = yield* ClaudeProcessPool;
-      yield* pool.retireSession(piSessionId, "shutdown");
-    });
+  const runtime = ManagedRuntime.make(Layer.orDie(layer));
   return {
-    startEpisode: (piStream, model, context, options) => {
-      const bridge = createEventBridge(
-        piStream,
-        model,
-        createToolNameMap(piContext(context).tools.map((tool) => tool.name)),
+    serve: (call, messageId, emit, signal) => {
+      const reply = createReply(
+        call.modelId,
+        createToolNameMap(call.tools.map((tool) => tool.name)),
+        messageId,
       );
-      runtime.runCallback(
-        runEpisode({
-          model,
-          context,
-          options: Option.fromUndefinedOr(options),
-          bridge,
-        }),
-        {
-          // pi's abort is the fiber's interruption.
-          signal: options?.signal,
-          onExit: (exit) => pushTerminalEvent(piStream, bridge, exit),
-        },
-      );
+      return runtime
+        .runPromiseExit(runEpisode({ call, reply, emit }).pipe(Effect.map(() => reply.message())), {
+          signal,
+        })
+        .then(outcomeOf);
     },
-    retireParkedProcesses: () => runtime.runPromise(retireParked).catch(() => undefined),
-    retireSession: (piSessionId) =>
-      runtime
-        .runPromise(piSessionId === undefined ? retireParked : retireParkedSession(piSessionId))
-        .catch(() => undefined),
     dispose: async () => {
       await runtime
-        .runPromise(retireParked.pipe(Effect.withSpan("ProviderRuntime.dispose", { root: true })))
+        .runPromise(
+          Effect.gen(function* () {
+            const pool = yield* ClaudeProcessPool;
+            yield* pool.retireAll("shutdown");
+          }).pipe(Effect.withSpan("ProviderRuntime.dispose", { root: true })),
+        )
         .catch(() => undefined);
       await runtime.dispose();
     },

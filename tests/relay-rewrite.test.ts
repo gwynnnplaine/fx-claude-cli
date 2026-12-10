@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { canonicalSessionContext, injectSystemMessages } from "../src/relay-rewrite";
+import { canonicalSessionContext } from "../src/relay-rewrite";
 
 // The shapes Claude Code 2.1.299 sends, with the reminders' text shortened.
 const ENV = "<system-reminder>\n# Environment\n…\n</system-reminder>";
@@ -246,7 +246,7 @@ describe("canonicalSessionContext, system-message layout", () => {
     expect(messages).toHaveLength(4);
   });
 
-  // Claude Code 2.1.312, when pi's history ends with tool results and then a
+  // Claude Code 2.1.312, when the client's history ends with tool results and then a
   // user message (a steering message, or a prompt after an abort): the API
   // merges them, and the CLI appends the context after the user's text.
   it("moves them back from a steering message after tool results", () => {
@@ -346,58 +346,5 @@ describe("canonicalSessionContext, system-message layout", () => {
         { role: "assistant", content: [text("hi")] },
       ]).outcome,
     ).toBe("unchanged");
-  });
-});
-
-describe("injectSystemMessages", () => {
-  const messages = [
-    { role: "user", content: [text("one")] },
-    { role: "assistant", content: [text("a")] },
-    { role: "user", content: [text("two")] },
-    { role: "assistant", content: [text("b")] },
-    { role: "user", content: [text("three")] },
-  ];
-  const system = (value: string) => ({ role: "system", content: [text(value)] });
-  const roles = (body: string) =>
-    (JSON.parse(body).messages as Array<{ role: string; content: Array<{ text: string }> }>).map(
-      (message) => (message.role === "system" ? `s:${message.content[0]?.text}` : message.role),
-    );
-
-  it("puts each before the assistant message that followed it, or at the end", () => {
-    const result = injectSystemMessages(JSON.stringify({ messages }), [
-      { beforeAssistant: 1, text: "x" },
-      { beforeAssistant: 1, text: "y" },
-      { beforeAssistant: null, text: "z" },
-    ]);
-    expect(result.injected).toBe(3);
-    expect(roles(result.body)).toEqual([
-      "user",
-      "assistant",
-      "user",
-      "s:x",
-      "s:y",
-      "assistant",
-      "user",
-      "s:z",
-    ]);
-    expect(JSON.parse(result.body).messages[3]).toEqual(system("x"));
-  });
-
-  it("puts one whose assistant message is not in the request at the end, in order", () => {
-    const result = injectSystemMessages(JSON.stringify({ messages: messages.slice(0, 1) }), [
-      { beforeAssistant: 3, text: "late" },
-      { beforeAssistant: 0, text: "early" },
-      { beforeAssistant: null, text: "end" },
-    ]);
-    expect(roles(result.body)).toEqual(["user", "s:early", "s:late", "s:end"]);
-  });
-
-  it("leaves a request alone when there is nothing to add or it cannot be read", () => {
-    const body = JSON.stringify({ messages });
-    expect(injectSystemMessages(body, [])).toEqual({ body, injected: 0 });
-    expect(injectSystemMessages("not json", [{ beforeAssistant: null, text: "x" }]).injected).toBe(
-      0,
-    );
-    expect(injectSystemMessages("{}", [{ beforeAssistant: null, text: "x" }]).injected).toBe(0);
   });
 });

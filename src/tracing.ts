@@ -3,7 +3,7 @@
  *
  * Traces are how this provider is debugged and verified (`scripts/trace.ts`).
  * The sink is on by default and writes one file per day under the user's
- * state directory; `PI_CLAUDE_CLI_TRACE=<path>` redirects it and `=off`
+ * state directory; `FX_CLAUDE_CLI_TRACE=<path>` redirects it and `=off`
  * disables it (see `src/trace-location.ts`). One record is appended when a
  * span starts, one for each span event, and one when the span ends.
  *
@@ -214,8 +214,7 @@ const fileTracer = (pathFor: (timeMillis: number) => string): Tracer.Tracer => {
 };
 
 /**
- * Replaces Effect's console logger, which would corrupt pi's RPC protocol and
- * TUI. Every `Effect.log*` call becomes an event on the current span.
+ * Replaces Effect's console logger, which would mix into the server's request log. Every `Effect.log*` call becomes an event on the current span.
  */
 const spanEventLoggerLayer = Logger.layer([Logger.tracerLogger]);
 
@@ -288,7 +287,7 @@ const tracerLayerFor = (target: TraceTarget) =>
 
 /**
  * Logs as span events always, and spans appended to the trace file unless
- * `PI_CLAUDE_CLI_TRACE=off`. Never fails: a directory that cannot be created
+ * `FX_CLAUDE_CLI_TRACE=off`. Never fails: a directory that cannot be created
  * or a file that cannot be written turns the file sink off.
  */
 export const tracingLayerWithoutDependencies = Layer.unwrap(

@@ -9,7 +9,7 @@
  */
 
 import { Option, Schema } from "effect";
-import type { SignedThinkingBlock } from "./signed-thinking.ts";
+import type { ImageBlock, RedactedThinkingBlock, TextBlock, ThinkingBlock } from "./messages.ts";
 import type { ThinkingControl } from "./thinking-config.ts";
 
 // ---- stdout: model stream ---------------------------------------------------
@@ -91,7 +91,7 @@ const ClaudeApiEvent = Schema.Struct({
 
 /**
  * One Anthropic streaming event (`message_start`, `content_block_delta`, …).
- * Only the fields the event bridge reads are described; event and delta types
+ * Only the fields the reply reads are described; event and delta types
  * it does not know pass through and are ignored there.
  */
 export type ClaudeApiEvent = typeof ClaudeApiEvent.Type;
@@ -154,7 +154,7 @@ const ClaudeAssistantBlock = Schema.Struct({
 
 /**
  * One content block of an `assistant` envelope: the CLI's own record of what
- * the model returned, built from the same API stream the provider bridges.
+ * the model returned, built from the same API stream the reply relays.
  */
 export type ClaudeAssistantBlock = typeof ClaudeAssistantBlock.Type;
 
@@ -237,7 +237,7 @@ export type CliMessage =
       /**
        * The CLI's record of an API message, written as each content block
        * completes (before its `content_block_stop`), one or more blocks at a
-       * time. Compared with what was bridged; never streamed to pi.
+       * time. Compared with what was streamed; never sent to the client.
        */
       readonly _tag: "AssistantMessage";
       /** The API message id, as on that message's `message_start`. */
@@ -251,7 +251,7 @@ export type CliMessage =
     }
   | {
       /**
-       * An envelope with nothing for pi's stream (`user`, `system`, anything
+       * An envelope with nothing for the client's stream (`user`, `system`, anything
        * new). It still counts as output for the inactivity timeout.
        */
       readonly _tag: "Other";
@@ -372,13 +372,13 @@ const decodeMcpToolCallParams = Schema.decodeUnknownOption(McpToolCallParams);
 
 /** What identifies an MCP `tools/call`: the tool and the block that asked. */
 export interface McpToolCall {
-  /** The pi tool name, without the MCP server prefix. */
+  /** The client's tool name, without the MCP server prefix. */
   readonly name: string;
   /** The assistant `tool_use` block this call executes, when the CLI tags it. */
   readonly toolUseId: Option.Option<string>;
 }
 
-/** Read a `tools/call` request's params. Arguments stay with pi's own toolCall. */
+/** Read a `tools/call` request's params. Arguments stay with the streamed `tool_use`. */
 export const decodeMcpToolCall = (params: unknown): Option.Option<McpToolCall> =>
   Option.map(decodeMcpToolCallParams(params), (decoded) => ({
     name: decoded.name,
@@ -395,16 +395,7 @@ export const decodeMcpCancelledRequestId = (params: unknown): Option.Option<Json
 // ---- stdin ------------------------------------------------------------------
 
 /** Text or an image, in the Anthropic API's encoding. */
-export type CliTextOrImageBlock =
-  | { readonly type: "text"; readonly text: string }
-  | {
-      readonly type: "image";
-      readonly source: {
-        readonly type: "base64";
-        readonly media_type: string;
-        readonly data: string;
-      };
-    };
+export type CliTextOrImageBlock = TextBlock | ImageBlock;
 
 /** One content block of a user message, in the Anthropic API's encoding. */
 export type CliUserContentBlock =
@@ -426,7 +417,8 @@ export type CliUserContentBlock =
 export type CliAssistantContentBlock =
   | { readonly type: "text"; readonly text: string }
   /** Signed thinking, exactly as the API returned it. */
-  | SignedThinkingBlock
+  | ThinkingBlock
+  | RedactedThinkingBlock
   | {
       readonly type: "tool_use";
       readonly id: string;

@@ -1,15 +1,14 @@
 /**
- * The in-band MCP server that advertises pi's tools to the Claude CLI.
+ * The in-band MCP server that advertises the client's tools to the Claude CLI.
  *
  * The CLI is launched with an `"type": "sdk"` MCP server named
  * `custom-tools`. It has no process and no socket: the CLI's MCP client
  * sends each JSON-RPC message as a `control_request` on stdout and reads the
  * answer from stdin. This module is the server's protocol, as pure functions;
  * `src/claude-process.ts` owns the conversation and holds a `tools/call`
- * open until pi has run the tool.
+ * open until the client has run the tool.
  */
 
-import type { Tool } from "@earendil-works/pi-ai";
 import { Option } from "effect";
 import {
   decodeMcpCancelledRequestId,
@@ -20,6 +19,7 @@ import {
   type McpToolCall,
 } from "./cli-protocol.ts";
 import { MCP_MAX_RESULT_SIZE_CHARS } from "./cli-tool-result.ts";
+import type { ToolDefinition } from "./messages.ts";
 import { mcpToolName } from "./tool-mapping.ts";
 
 /** Name of the in-band server; the CLI prefixes tool names with it. */
@@ -38,26 +38,28 @@ export const MCP_TOOLS_CHANGED_METHOD = "notifications/tools/list_changed";
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
 
-/** One of pi's tools as MCP `tools/list` returns it. */
+/** One of the client's tools as MCP `tools/list` returns it. */
 export interface McpToolDefinition {
   readonly name: string;
   readonly description: string;
-  readonly inputSchema: Tool["parameters"];
+  readonly inputSchema: ToolDefinition["inputSchema"];
   readonly _meta: { readonly "anthropic/maxResultSizeChars": number };
 }
 
 /**
- * pi's tools for the request, with argument schemas unchanged, under names
+ * The client's tools for the request, with argument schemas unchanged, under names
  * the CLI and the API take as they are. A second tool of the same name is
  * left out: the model could not tell them apart.
  */
-export const mcpToolDefinitions = (tools: ReadonlyArray<Tool>): ReadonlyArray<McpToolDefinition> =>
+export const mcpToolDefinitions = (
+  tools: ReadonlyArray<ToolDefinition>,
+): ReadonlyArray<McpToolDefinition> =>
   tools
     .filter((tool, index) => tools.findIndex((other) => other.name === tool.name) === index)
     .map((tool) => ({
       name: mcpToolName(tool.name),
       description: tool.description,
-      inputSchema: tool.parameters,
+      inputSchema: tool.inputSchema,
       _meta: { "anthropic/maxResultSizeChars": MCP_MAX_RESULT_SIZE_CHARS },
     }));
 
@@ -87,7 +89,7 @@ export type McpServerAction =
   | { readonly _tag: "ListTools"; readonly response: McpResponse }
   /** A notification: acknowledged on the control channel, nothing else. */
   | { readonly _tag: "Acknowledge" }
-  /** A `tools/call`: answered once pi has run the tool. */
+  /** A `tools/call`: answered once the client has run the tool. */
   | {
       readonly _tag: "CallTool";
       readonly id: JsonRpcId;

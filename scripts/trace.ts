@@ -1,12 +1,12 @@
 /**
- * Trace CLI for pi-claude-cli: reads the span records `src/tracing.ts`
+ * Trace CLI for fx-claude-cli: reads the span records `src/tracing.ts`
  * writes, and is the feedback loop for every provider scenario.
  *
  *   node scripts/trace.ts --help
  *
- * With no `--file` a command reads `PI_CLAUDE_CLI_TRACE` when it names a
+ * With no `--file` a command reads `FX_CLAUDE_CLI_TRACE` when it names a
  * file, otherwise the newest daily file in the default trace directory, so
- * `trace tree --last` works straight after any pi session. `--run` reads the
+ * `trace tree --last` works straight after any request. `--run` reads the
  * file of the most recent `trace run` instead.
  */
 
@@ -730,7 +730,7 @@ const runCommand = Command.make(
           stdout: "inherit",
           stderr: "inherit",
           extendEnv: true,
-          env: { PI_CLAUDE_CLI_TRACE: file },
+          env: { FX_CLAUDE_CLI_TRACE: file },
           // Same process group, so Ctrl-C reaches the traced command.
           detached: false,
         }),
@@ -762,14 +762,14 @@ const runCommand = Command.make(
   }),
 ).pipe(
   Command.withDescription(
-    "Create a fresh trace file, set PI_CLAUDE_CLI_TRACE, run the command, print the tree, exit with the command's status",
+    "Create a fresh trace file, set FX_CLAUDE_CLI_TRACE, run the command, print the tree, exit with the command's status",
   ),
 );
 
 // ---- main -------------------------------------------------------------------
 
 const traceCommand = Command.make("trace").pipe(
-  Command.withDescription("Inspect and assert on pi-claude-cli span traces"),
+  Command.withDescription("Inspect and assert on fx-claude-cli span traces"),
   Command.withSubcommands([
     runCommand,
     treeCommand,

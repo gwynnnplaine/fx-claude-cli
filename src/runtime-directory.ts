@@ -37,13 +37,13 @@ export interface IRuntimeDirectory {
 
 /** Provides the private runtime directory. */
 export class RuntimeDirectory extends Context.Service<RuntimeDirectory, IRuntimeDirectory>()(
-  "pi-claude-cli/RuntimeDirectory",
+  "fx-claude-cli/RuntimeDirectory",
 ) {}
 
 /**
  * Remove the directory when the process exits without the runtime having
  * been disposed. Effect finalizers cannot run in an `exit` handler, so this
- * last resort is synchronous. A SIGKILLed pi still leaves the directory.
+ * last resort is synchronous. A SIGKILLed server still leaves the directory.
  */
 const removeOnProcessExit = (directory: string) =>
   Effect.acquireRelease(
@@ -65,7 +65,7 @@ const removeOnProcessExit = (directory: string) =>
 export const makeRuntimeDirectory = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const created = yield* fs.makeTempDirectoryScoped({ prefix: "pi-claude-" }).pipe(Effect.result);
+  const created = yield* fs.makeTempDirectoryScoped({ prefix: "fx-claude-" }).pipe(Effect.result);
   if (Result.isSuccess(created)) yield* removeOnProcessExit(created.success);
 
   return RuntimeDirectory.of({
@@ -77,7 +77,7 @@ export const makeRuntimeDirectory = Effect.gen(function* () {
       if (Result.isFailure(created))
         return yield* new RuntimeDirectoryError({
           operation: "CreateDirectory",
-          message: `pi-claude-cli could not create its private temporary directory (${created.failure.message}). Check that the system temp directory exists and is writable, then start a new pi session.`,
+          message: `fx-claude-cli could not create its private temporary directory (${created.failure.message}). Check that the system temp directory exists and is writable, then start a new pi session.`,
         });
       const file = path.join(created.success, `system-prompt-${cliSessionId}.txt`);
       yield* Effect.acquireRelease(
@@ -88,7 +88,7 @@ export const makeRuntimeDirectory = Effect.gen(function* () {
           Effect.fail(
             new RuntimeDirectoryError({
               operation: "StageSystemPrompt",
-              message: `pi-claude-cli could not stage the system prompt for the Claude CLI (${error.message}).`,
+              message: `fx-claude-cli could not stage the system prompt for the Claude CLI (${error.message}).`,
             }),
           ),
         ),

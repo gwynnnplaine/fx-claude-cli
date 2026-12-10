@@ -4,12 +4,8 @@
  * A short-lived CLI process, separate from the ones that serve model calls,
  * is sent one `initialize` control request; its response lists the account's
  * models; then its stdin is closed and it exits. Nothing is sent to a model,
- * so the probe spends no tokens. A refresh runs it once or twice, normally
- * once a day per machine (pi persists the result; `src/model-refresh.ts`
- * decides when), and never on the path of a model call.
- *
- * Loaded on demand by `index.ts`, like the provider runtime: importing Effect
- * at pi start would cost every session.
+ * so the probe spends no tokens. The server runs it for `GET /v1/models`,
+ * never on the path of a model call.
  */
 
 import { type Cause, Duration, Effect, Layer, Option, Queue, Schema, Stream } from "effect";
@@ -20,7 +16,6 @@ import {
   claudeConfigEnvironment,
   SUBSCRIPTION_OVERRIDE_ENV_VARS,
 } from "./subscription-env.ts";
-import { parseCliVersion } from "./cli-requirements.ts";
 import { nodeChildProcessSpawnerLayer } from "./node-platform.ts";
 import { tracingLayer } from "./tracing.ts";
 
@@ -179,52 +174,11 @@ export const requestAccountModels = Effect.fn("ModelProbe.requestAccountModels",
   },
 );
 
-/** How long `claude --version` may take. */
-const VERSION_TIMEOUT = Duration.seconds(5);
-
-/**
- * The installed CLI's version.
- *
- * @returns None when the CLI is missing, does not answer in time or prints
- *   no version. Never fails.
- */
-export const requestCliVersion = Effect.fn("ModelProbe.requestCliVersion", {
-  root: true,
-})(function* () {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const version = yield* spawner
-    .string(
-      ChildProcess.make(claudeCommand(), ["--version"], {
-        extendEnv: true,
-        env: claudeConfigEnvironment(),
-        stdin: "ignore",
-        detached: false,
-        killSignal: "SIGKILL",
-      }),
-    )
-    .pipe(
-      Effect.timeoutOption(VERSION_TIMEOUT),
-      Effect.map(Option.flatMap(parseCliVersion)),
-      Effect.orElseSucceed(() => Option.none<string>()),
-    );
-  yield* Effect.annotateCurrentSpan({
-    version: Option.getOrElse(version, () => "none"),
-  });
-  return version;
-});
-
 const probeLayer = Layer.merge(nodeChildProcessSpawnerLayer, tracingLayer);
 
-/** The installed CLI's version, for `index.ts`; undefined when there is none. */
-export const probeCliVersion = (signal: AbortSignal): Promise<string | undefined> =>
-  Effect.runPromise(
-    requestCliVersion().pipe(Effect.map(Option.getOrUndefined), Effect.provide(probeLayer)),
-    { signal },
-  );
-
 /**
- * The boundary with `index.ts`: no Effect types. Aborting `signal` ends the
- * probe and its process.
+ * The boundary with the HTTP server: no Effect types. Aborting `signal`
+ * ends the probe and its process.
  */
 export const probeAccountModels = (signal: AbortSignal): Promise<ReadonlyArray<CliAccountModel>> =>
   Effect.runPromise(requestAccountModels().pipe(Effect.provide(probeLayer)), {

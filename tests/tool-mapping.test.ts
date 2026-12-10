@@ -9,7 +9,7 @@ import {
   mcpToolNameOfClaudeTool,
 } from "../src/tool-mapping";
 
-describe("pi tool names on the CLI side", () => {
+describe("client tool names on the CLI side", () => {
   it("recognizes only tools under the in-band server's prefix", () => {
     expect(isHandoffClaudeTool(`${CUSTOM_TOOLS_MCP_PREFIX}bash`)).toBe(true);
     expect(isHandoffClaudeTool("Bash")).toBe(false);
@@ -43,7 +43,7 @@ describe("pi tool names on the CLI side", () => {
     expect(mcpToolName("deploy.prod")).not.toBe(mcpToolName("deploy:prod"));
   });
 
-  it("maps the model's names back to pi's", () => {
+  it("maps the model's names back to the client's", () => {
     const toPi = createToolNameMap(["bash", "deploy.prod", "x".repeat(60)]);
     expect(toPi(claudeToolName("bash"))).toBe("bash");
     expect(toPi(claudeToolName("deploy.prod"))).toBe("deploy.prod");
@@ -51,7 +51,7 @@ describe("pi tool names on the CLI side", () => {
     expect(toPi(`${CUSTOM_TOOLS_MCP_PREFIX}invented`)).toBe("invented");
   });
 
-  it("lets a safe pi name keep its name over another tool's alias", () => {
+  it("lets a safe client name keep its name over another tool's alias", () => {
     const alias = mcpToolName("deploy.prod");
     const toPi = createToolNameMap(["deploy.prod", alias]);
     expect(toPi(claudeToolName(alias))).toBe(alias);

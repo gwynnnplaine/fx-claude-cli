@@ -2,9 +2,9 @@
  * Scenario: the trace sink's default location.
  *
  * Runs the sample program three ways under a throwaway state directory and
- * checks what lands on disk: with `PI_CLAUDE_CLI_TRACE` unset the sink writes
+ * checks what lands on disk: with `FX_CLAUDE_CLI_TRACE` unset the sink writes
  * a private daily file and prunes files past the retention window, the trace
- * CLI finds that file with no `--file`, and `PI_CLAUDE_CLI_TRACE=off` writes
+ * CLI finds that file with no `--file`, and `FX_CLAUDE_CLI_TRACE=off` writes
  * nothing.
  */
 
@@ -35,9 +35,9 @@ const main = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const scripts = path.resolve(import.meta.dirname, "..");
   const stateHome = yield* fs.makeTempDirectoryScoped({
-    prefix: "pi-claude-trace-default-",
+    prefix: "fx-claude-trace-default-",
   });
-  const traces = path.join(stateHome, "pi-claude-cli", "traces");
+  const traces = path.join(stateHome, "fx-claude-cli", "traces");
   const today = path.join(traces, dailyTraceFileName(Date.now()));
 
   /** Run a script with this scenario's state directory; `trace` picks the sink. */
@@ -45,7 +45,7 @@ const main = Effect.gen(function* () {
     spawner.exitCode(
       ChildProcess.make(process.execPath, [script, ...args], {
         extendEnv: true,
-        env: { XDG_STATE_HOME: stateHome, PI_CLAUDE_CLI_TRACE: trace },
+        env: { XDG_STATE_HOME: stateHome, FX_CLAUDE_CLI_TRACE: trace },
         stdin: "ignore",
         stdout: "ignore",
         stderr: "inherit",
@@ -58,7 +58,7 @@ const main = Effect.gen(function* () {
   yield* run(sample, [], "off");
   yield* check(
     !(yield* fs.exists(traces)),
-    "PI_CLAUDE_CLI_TRACE=off still created the trace directory",
+    "FX_CLAUDE_CLI_TRACE=off still created the trace directory",
   );
 
   // Unset: a private daily file.

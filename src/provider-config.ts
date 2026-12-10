@@ -14,7 +14,7 @@
 import { Config, Context, Duration, Effect, Layer, Option } from "effect";
 
 /**
- * The turn relay between the CLI and the API (`PI_CLAUDE_CLI_RELAY`, a
+ * The turn relay between the CLI and the API (`FX_CLAUDE_CLI_RELAY`, a
  * debugging switch). `rewrite`, the default, routes the CLI through the
  * relay and applies its request rewrites (`src/relay-rewrite.ts`); `shadow`
  * records each request and changes nothing; `off` lets the CLI talk to the
@@ -28,14 +28,13 @@ export type TraceWireDetail = "counts" | "events" | "raw";
 /** Defines the provider configuration. */
 export interface IProviderConfig {
   /**
-   * Longest stdout silence tolerated while an episode is attached, when pi's
-   * stream options carry no `timeoutMs`. Past it the episode fails with
-   * `InactivityTimeout` and the process is killed.
+   * Longest stdout silence tolerated while an episode is attached. Past it
+   * the episode fails with `InactivityTimeout` and the process is killed.
    */
   readonly inactivityTimeout: Duration.Duration;
   /** Idle lifetime of a process parked after a turn; none parks nothing. */
   readonly keepalive: Option.Option<Duration.Duration>;
-  /** Most processes parked at once across pi sessions; each holds ~500 MB. */
+  /** Most processes parked at once across conversations; each holds ~500 MB. */
   readonly maxParked: number;
   /** Idle lifetime of a process parked inside a tool call. */
   readonly handoffWait: Duration.Duration;
@@ -45,16 +44,16 @@ export interface IProviderConfig {
   readonly restrictedMode: boolean;
   readonly traceWireDetail: TraceWireDetail;
   readonly relay: RelayMode;
-  /** `PI_CLAUDE_CLI_RELAY_DUMP`: a directory for relayed request bodies (content!). */
+  /** `FX_CLAUDE_CLI_RELAY_DUMP`: a directory for relayed request bodies (content!). */
   readonly relayDump: Option.Option<string>;
 }
 
 /** Provides the provider configuration. */
 export class ProviderConfig extends Context.Service<ProviderConfig, IProviderConfig>()(
-  "pi-claude-cli/ProviderConfig",
+  "fx-claude-cli/ProviderConfig",
 ) {}
 
-/** Five minutes, when pi sets no timeout of its own. */
+/** Five minutes, the longest an episode waits on a silent CLI. */
 const DEFAULT_INACTIVITY_TIMEOUT = Duration.minutes(5);
 /**
  * One hour: Claude Code writes its prompt cache with a one-hour lifetime. A
@@ -64,7 +63,7 @@ const DEFAULT_INACTIVITY_TIMEOUT = Duration.minutes(5);
 const KEEPALIVE = Duration.hours(1);
 const MAX_PARKED = 4;
 const HANDOFF_WAIT = Duration.minutes(30);
-/** One hour: tool calls block in the CLI's MCP client while pi runs the tool. */
+/** One hour: tool calls block in the CLI's MCP client while the client runs the tool. */
 const MCP_TOOL_TIMEOUT_MILLIS = "3600000";
 
 /** An environment variable as text; unset, empty and unreadable are all none. */
@@ -80,7 +79,7 @@ const TRUTHY_FLAG_VALUES = new Set(["1", "true", "yes"]);
 const envFlag = (name: string) =>
   envText(name).pipe(Effect.map(Option.exists((v) => TRUTHY_FLAG_VALUES.has(v.toLowerCase()))));
 
-const traceWireDetail = envText("PI_CLAUDE_CLI_TRACE_WIRE").pipe(
+const traceWireDetail = envText("FX_CLAUDE_CLI_TRACE_WIRE").pipe(
   Effect.map((text): TraceWireDetail => {
     const value = Option.getOrElse(text, () => "").toLowerCase();
     if (value === "raw") return "raw";
@@ -88,7 +87,7 @@ const traceWireDetail = envText("PI_CLAUDE_CLI_TRACE_WIRE").pipe(
   }),
 );
 
-const relay = envText("PI_CLAUDE_CLI_RELAY").pipe(
+const relay = envText("FX_CLAUDE_CLI_RELAY").pipe(
   Effect.map((text): RelayMode => {
     const value = Option.getOrElse(text, () => "rewrite").toLowerCase();
     if (value === "shadow") return "shadow";
@@ -109,7 +108,7 @@ export const makeProviderConfig = Effect.gen(function* () {
     restrictedMode: simple || safe,
     traceWireDetail: yield* traceWireDetail,
     relay: yield* relay,
-    relayDump: yield* envText("PI_CLAUDE_CLI_RELAY_DUMP"),
+    relayDump: yield* envText("FX_CLAUDE_CLI_RELAY_DUMP"),
   });
 });
 

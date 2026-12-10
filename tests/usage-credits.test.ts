@@ -6,9 +6,6 @@ import {
   usageCreditsChargeMessage,
 } from "../src/usage-credits";
 
-/** pi's own rule for errors it must not retry (pi-ai `utils/retry`). */
-const NOT_RETRIED = /billing/i;
-
 describe("isChargedToUsageCredits", () => {
   it("is true only when the CLI says the call used usage credits", () => {
     expect(isChargedToUsageCredits({ isUsingOverage: true })).toBe(true);
@@ -25,7 +22,6 @@ describe("usageCreditsChargeMessage", () => {
       rateLimitType: "five_hour",
       isUsingOverage: true,
     });
-    expect(message).toMatch(NOT_RETRIED);
     expect(message).toContain("allowed_warning, five_hour");
     expect(message).toContain("claude.ai/settings/usage");
     expect(message).toContain(`${ALLOW_USAGE_CREDITS_ENV}=1`);
@@ -45,7 +41,6 @@ describe("describeUsageCreditsRejection", () => {
     "This request draws from your usage credits",
   ])("rewrites %j into a billing error that keeps the original", (original) => {
     const rewritten = describeUsageCreditsRejection(original);
-    expect(rewritten).toMatch(NOT_RETRIED);
     expect(rewritten).toContain(`Original error: ${original}`);
   });
 

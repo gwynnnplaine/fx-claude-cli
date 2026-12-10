@@ -220,7 +220,7 @@ export const traceAttributeText = (value: unknown): string =>
   typeof value === "string" ? value : JSON.stringify(value);
 
 /**
- * Read an attribute as text. `pid` falls back to the pi process that wrote
+ * Read an attribute as text. `pid` falls back to the server process that wrote
  * the span when the span carries no `pid` attribute of its own.
  */
 export const readTraceAttribute = (span: TraceSpan, key: string): Option.Option<string> => {

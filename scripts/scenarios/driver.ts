@@ -1,24 +1,14 @@
 /**
- * Scenario driver: runs one named sequence of pi model calls against the
- * provider runtime, with the stub CLI first on PATH.
+ * Scenario driver: runs one named sequence of Messages API calls against the
+ * server, with the stub CLI first on PATH.
  *
  *   node scripts/scenarios/driver.ts <scenario>
  *
  * Run through `scripts/scenarios.ts`, which sets the environment, records the
  * trace and asserts on it. The driver itself only checks what a trace cannot
- * show: the terminal event pi received and files on disk.
+ * show: the reply the client received and files on disk.
  */
 
-import {
-  type Api,
-  type AssistantMessage,
-  type AssistantMessageEvent,
-  createAssistantMessageEventStream,
-  type Message,
-  type Model,
-  type Tool,
-} from "@earendil-works/pi-ai";
-import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import * as NodeRuntime from "@effect/platform-node-shared/NodeRuntime";
 import {
   Config,
@@ -33,14 +23,11 @@ import {
   Path,
   Ref,
   Schema,
+  type Scope,
 } from "effect";
-import { Type } from "typebox";
 import { MCP_MAX_RESULT_SIZE_CHARS } from "../../src/cli-tool-result.ts";
-import type { EpisodeOptions } from "../../src/episode.ts";
+import type { AssistantBlock, Message, ToolDefinition } from "../../src/messages.ts";
 import { nodeFileSystemLayer } from "../../src/node-platform.ts";
-import { RATE_LIMIT_DIAGNOSTIC } from "../../src/event-bridge.ts";
-import { readSignedThinking } from "../../src/signed-thinking.ts";
-import { isClaudeToolUseId } from "../../src/tool-call-id.ts";
 import { providerConfigLayerWith } from "../../src/provider-config.ts";
 import {
   providerLayer,
@@ -48,6 +35,9 @@ import {
   type ProviderRuntime,
   startProviderRuntime,
 } from "../../src/provider-runtime.ts";
+import type { CliEffortLevel } from "../../src/thinking-config.ts";
+import type { MessagesStreamEvent, Usage } from "../../src/reply.ts";
+import { startMessagesServer } from "../../src/server.ts";
 
 /** The driver saw something other than what the scenario expects. */
 class ScenarioExpectationFailed extends Data.TaggedError("ScenarioExpectationFailed")<{
@@ -57,46 +47,145 @@ class ScenarioExpectationFailed extends Data.TaggedError("ScenarioExpectationFai
 const expect = (condition: boolean, message: string) =>
   condition ? Effect.void : Effect.fail(new ScenarioExpectationFailed({ message }));
 
-// ---- a pi conversation -----------------------------------------------------
+const MODEL = "claude-haiku-4-5";
 
-const SESSION_ID = "scenario-session";
-
-const tool = (name: string): Tool => ({
+const tool = (name: string): ToolDefinition => ({
   name,
   description: `Stub ${name} tool`,
-  parameters: Type.Object({ path: Type.String() }),
-});
-
-const builtinHaiku = getBuiltinModels("anthropic").find((model) => model.id === "claude-haiku-4-5");
-
-/** The model as pi hands it to this provider. */
-const scenarioModel = Effect.gen(function* () {
-  if (builtinHaiku === undefined)
-    return yield* new ScenarioExpectationFailed({
-      message: "pi-ai no longer lists claude-haiku-4-5",
-    });
-  const model: Model<Api> = {
-    ...builtinHaiku,
-    provider: "pi-claude-cli",
-    api: "pi-claude-cli",
-  };
-  return model;
+  inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
 });
 
 interface Conversation {
-  readonly systemPrompt: string;
-  readonly tools: ReadonlyArray<Tool>;
+  readonly system: string;
+  readonly tools: ReadonlyArray<ToolDefinition>;
   readonly messages: ReadonlyArray<Message>;
 }
 
-const textOf = (message: AssistantMessage): string =>
-  message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+/** What the client got back for one request. */
+type Answer =
+  | {
+      readonly _tag: "Message";
+      readonly id: string;
+      readonly stopReason: string;
+      readonly content: ReadonlyArray<AssistantBlock>;
+      readonly usage: Usage;
+    }
+  /** An error response, or an `error` event after the stream started. */
+  | {
+      readonly _tag: "Error";
+      readonly status: number;
+      readonly type: string;
+      readonly message: string;
+      readonly content: ReadonlyArray<AssistantBlock>;
+    }
+  /** The client went away; `content` is what it had received. */
+  | { readonly _tag: "Aborted"; readonly content: ReadonlyArray<AssistantBlock> };
 
-/** One runtime and one conversation, driven the way pi drives a provider. */
-const scenarioSession = Effect.fn("ScenarioDriver.session")(function* (runtime: ProviderRuntime) {
-  const model = yield* scenarioModel;
+/** One server-sent event, as `src/server.ts` writes it. */
+type StreamEvent =
+  | MessagesStreamEvent
+  | { readonly type: "error"; readonly error: { readonly type: string; readonly message: string } };
+
+/** Apply one delta to the block it extends; a tool call's input arrives as partial JSON. */
+const extend = (
+  block: AssistantBlock,
+  delta: Extract<MessagesStreamEvent, { type: "content_block_delta" }>["delta"],
+  json: string,
+): [AssistantBlock, string] => {
+  if (delta.type === "text_delta" && block.type === "text")
+    return [{ ...block, text: block.text + delta.text }, json];
+  if (delta.type === "thinking_delta" && block.type === "thinking")
+    return [{ ...block, thinking: block.thinking + delta.thinking }, json];
+  if (delta.type === "signature_delta" && block.type === "thinking")
+    return [{ ...block, signature: block.signature + delta.signature }, json];
+  if (delta.type === "input_json_delta") return [block, json + delta.partial_json];
+  return [block, json];
+};
+
+/** Rebuild the message from its events, as a client does. */
+function accumulate(events: ReadonlyArray<StreamEvent>) {
+  const blocks: AssistantBlock[] = [];
+  const json: string[] = [];
+  let id = "";
+  let stopReason = "";
+  let usage: Usage = {
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+  };
+  for (const event of events) {
+    switch (event.type) {
+      case "message_start":
+        id = event.message.id;
+        usage = event.message.usage;
+        break;
+      case "content_block_start":
+        blocks[event.index] = event.content_block;
+        json[event.index] = "";
+        break;
+      case "content_block_delta": {
+        const block = blocks[event.index];
+        if (block === undefined) break;
+        [blocks[event.index], json[event.index]] = extend(
+          block,
+          event.delta,
+          json[event.index] ?? "",
+        );
+        break;
+      }
+      case "content_block_stop": {
+        const block = blocks[event.index];
+        const input = json[event.index] ?? "";
+        if (block?.type === "tool_use" && input !== "")
+          blocks[event.index] = { ...block, input: JSON.parse(input) };
+        break;
+      }
+      case "message_delta":
+        stopReason = event.delta.stop_reason;
+        usage = event.usage;
+        break;
+      case "message_stop":
+      case "error":
+        break;
+    }
+  }
+  return { id, stopReason, usage, content: blocks.filter((block) => block !== undefined) };
+}
+
+const textOf = (content: ReadonlyArray<AssistantBlock>): string =>
+  content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+
+const describe = (answer: Answer): string => {
+  switch (answer._tag) {
+    case "Message":
+      return `${answer.stopReason}: ${textOf(answer.content)}`;
+    case "Error":
+      return `${answer.status} ${answer.type}: ${answer.message}`;
+    case "Aborted":
+      return `aborted: ${textOf(answer.content)}`;
+  }
+};
+
+/** Per-call options: what the client changes between requests. */
+interface CallOptions {
+  readonly effort?: CliEffortLevel;
+  readonly signal?: AbortSignal;
+  /** Sees each event as it arrives. */
+  readonly onEvent?: (event: StreamEvent) => void;
+}
+
+/**
+ * One server and one conversation, driven the way fx drives the API: it
+ * hangs up as soon as it reads `message_stop`, without waiting for the
+ * response to end.
+ */
+const scenarioSession = Effect.fn("ScenarioDriver.session")(function* (
+  baseUrl: Ref.Ref<string>,
+  system = "You are a scenario.",
+) {
   const conversation = yield* Ref.make<Conversation>({
-    systemPrompt: "You are a scenario.",
+    system,
     tools: [tool("read"), tool("bash")],
     messages: [],
   });
@@ -106,98 +195,164 @@ const scenarioSession = Effect.fn("ScenarioDriver.session")(function* (runtime: 
       messages: [...current.messages, message],
     }));
 
-  /**
-   * One pi model call over the current conversation; appends the answer.
-   * `onEvent` sees each stream event as pi would.
-   */
-  const call = (
-    options: EpisodeOptions = {},
-    onEvent: (event: AssistantMessageEvent) => void = () => undefined,
-  ) =>
+  const request = async (
+    current: Conversation,
+    url: string,
+    options: CallOptions,
+  ): Promise<Answer> => {
+    const events: StreamEvent[] = [];
+    const hangUp = new AbortController();
+    try {
+      const response = await fetch(`${url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+        signal:
+          options.signal === undefined
+            ? hangUp.signal
+            : AbortSignal.any([options.signal, hangUp.signal]),
+        body: JSON.stringify({
+          model: MODEL,
+          max_tokens: 16_000,
+          stream: true,
+          system: current.system,
+          messages: current.messages,
+          tools: current.tools.map((each) => ({
+            name: each.name,
+            description: each.description,
+            input_schema: each.inputSchema,
+          })),
+          ...(options.effort === undefined ? {} : { output_config: { effort: options.effort } }),
+        }),
+      });
+      if (!response.ok) {
+        const body: unknown = await response.json();
+        const error = Schema.decodeUnknownSync(
+          Schema.Struct({ error: Schema.Struct({ type: Schema.String, message: Schema.String }) }),
+        )(body).error;
+        return { _tag: "Error", status: response.status, ...error, content: [] };
+      }
+      const decoder = new TextDecoder();
+      let buffered = "";
+      reading: for await (const chunk of response.body ?? []) {
+        buffered += decoder.decode(chunk, { stream: true });
+        let end = buffered.indexOf("\n\n");
+        while (end !== -1) {
+          const dataLine = buffered
+            .slice(0, end)
+            .split("\n")
+            .find((line) => line.startsWith("data: "));
+          buffered = buffered.slice(end + 2);
+          end = buffered.indexOf("\n\n");
+          if (dataLine === undefined) continue;
+          const event: StreamEvent = JSON.parse(dataLine.slice("data: ".length));
+          events.push(event);
+          options.onEvent?.(event);
+          if (event.type === "error")
+            return {
+              _tag: "Error",
+              status: 200,
+              ...event.error,
+              content: accumulate(events).content,
+            };
+          if (event.type === "message_stop") break reading;
+        }
+      }
+      return { _tag: "Message", ...accumulate(events) };
+    } catch (cause) {
+      if (options.signal?.aborted === true)
+        return { _tag: "Aborted", content: accumulate(events).content };
+      throw cause;
+    } finally {
+      hangUp.abort();
+    }
+  };
+
+  /** One request over the current conversation; appends a completed answer. */
+  const call = (options: CallOptions = {}) =>
     Effect.gen(function* () {
       const current = yield* Ref.get(conversation);
-      const answer = yield* Effect.promise(async () => {
-        const stream = createAssistantMessageEventStream();
-        runtime.startEpisode(
-          stream,
-          model,
-          {
-            systemPrompt: current.systemPrompt,
-            tools: [...current.tools],
-            messages: [...current.messages],
-          },
-          { sessionId: SESSION_ID, ...options },
-        );
-        for await (const event of stream) onEvent(event);
-        return stream.result();
-      });
-      yield* append(answer);
-      yield* Console.log(`  ${answer.stopReason}: ${answer.errorMessage ?? textOf(answer)}`);
+      const url = yield* Ref.get(baseUrl);
+      const answer = yield* Effect.promise(() => request(current, url, options));
+      if (answer._tag === "Message") yield* append({ role: "assistant", content: answer.content });
+      yield* Console.log(`  ${describe(answer)}`);
       return answer;
     });
 
-  const user = (text: string) => append({ role: "user", content: text, timestamp: Date.now() });
+  const user = (text: string) => append({ role: "user", content: [{ type: "text", text }] });
 
   /** Say something and get the model's answer. */
-  const say = (
-    text: string,
-    options?: EpisodeOptions,
-    onEvent?: (event: AssistantMessageEvent) => void,
-  ) => Effect.andThen(user(text), call(options, onEvent));
+  const say = (text: string, options?: CallOptions) => Effect.andThen(user(text), call(options));
 
-  /** Answer every tool call of the latest assistant message, as pi would. */
+  /** Answer every tool call of the latest assistant message, in one user message. */
   const answerToolCalls = (text: string | ((toolName: string) => string)) =>
     Effect.gen(function* () {
       const { messages } = yield* Ref.get(conversation);
-      const latest = messages[messages.length - 1];
+      const latest = messages.at(-1);
       if (latest?.role !== "assistant") return;
-      for (const block of latest.content) {
-        if (block.type !== "toolCall") continue;
-        yield* append({
-          role: "toolResult",
-          toolCallId: block.id,
-          toolName: block.name,
-          content: [
-            {
-              type: "text",
-              text: typeof text === "string" ? text : text(block.name),
-            },
-          ],
-          isError: false,
-          timestamp: Date.now(),
-        });
-      }
+      const results = latest.content.flatMap((block) =>
+        block.type === "tool_use"
+          ? [
+              {
+                type: "tool_result" as const,
+                tool_use_id: block.id,
+                content: [
+                  {
+                    type: "text" as const,
+                    text: typeof text === "string" ? text : text(block.name),
+                  },
+                ],
+              },
+            ]
+          : [],
+      );
+      yield* append({ role: "user", content: results });
     });
 
   return {
+    /** Another conversation on the same server. */
+    another: (otherSystem: string) => scenarioSession(baseUrl, otherSystem),
     say,
     call,
     user,
     append,
     answerToolCalls,
     update: (change: (current: Conversation) => Conversation) => Ref.update(conversation, change),
-    retireParked: Effect.promise(() => runtime.retireParkedProcesses()),
-    /** What pi's session cleanup does when it disposes this session. */
-    retireSession: Effect.promise(() => runtime.retireSession(SESSION_ID)),
     messages: Effect.map(Ref.get(conversation), (current) => current.messages),
   };
 });
 
 type ScenarioSession = Effect.Success<ReturnType<typeof scenarioSession>>;
 
-const expectDone = (answer: AssistantMessage, text: string) =>
+const expectDone = (answer: Answer, text: string) =>
   expect(
-    answer.stopReason === "stop" && textOf(answer).includes(text),
-    `expected a completed answer containing "${text}", got ${answer.stopReason}: ${answer.errorMessage ?? textOf(answer)}`,
+    answer._tag === "Message" &&
+      answer.stopReason === "end_turn" &&
+      textOf(answer.content).includes(text),
+    `expected a completed answer containing "${text}", got ${describe(answer)}`,
   );
 
-const expectError = (answer: AssistantMessage, reason: "error" | "aborted", text: string) =>
+const expectError = (answer: Answer, type: string, text: string) =>
   expect(
-    answer.stopReason === reason && (answer.errorMessage ?? "").includes(text),
-    `expected ${reason} mentioning "${text}", got ${answer.stopReason}: ${answer.errorMessage ?? textOf(answer)}`,
+    answer._tag === "Error" && answer.type === type && answer.message.includes(text),
+    `expected ${type} mentioning "${text}", got ${describe(answer)}`,
   );
 
-// ---- scenarios -------------------------------------------------------------
+const toolCallNames = (answer: Answer): ReadonlyArray<string> =>
+  answer._tag === "Aborted"
+    ? []
+    : answer.content.flatMap((block) => (block.type === "tool_use" ? [block.name] : []));
+
+const expectToolCalls = (answer: Answer, names: ReadonlyArray<string>) =>
+  expect(
+    answer._tag === "Message" &&
+      answer.stopReason === "tool_use" &&
+      [...toolCallNames(answer)].sort().join() === [...names].sort().join(),
+    `expected one message calling ${names.join(" and ")}, got ${toolCallNames(answer).join() || describe(answer)}`,
+  );
+
+/** Neither an error nor an abort. */
+const expectAnswered = (answer: Answer) =>
+  expect(answer._tag === "Message", `expected an answer, got ${describe(answer)}`);
 
 const scenarioDirectory = Config.String("SCENARIO_TMP");
 
@@ -208,49 +363,24 @@ const readStubFile = (name: string) =>
     return yield* fs.readFileString(path.join(yield* scenarioDirectory, name));
   });
 
-/** A tool call id as another provider mints it: too long and with `|`. */
-const FOREIGN_TOOL_CALL_ID = `call_${"x".repeat(70)}|fc_scenario`;
-
-/**
- * A finished exchange another provider served: a tool call with an id Claude
- * would reject, its result, and the answer.
- */
-const foreignToolExchange = (session: ScenarioSession) =>
+/** A finished exchange: a tool call, its result, and the answer. */
+const finishedToolExchange = (session: ScenarioSession, round: number) =>
   Effect.gen(function* () {
-    const foreign = {
-      api: "openai-responses",
-      provider: "openai",
-      model: "gpt-scenario",
-      usage: {
-        input: 1,
-        output: 1,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 2,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      timestamp: Date.now(),
-    } as const;
+    const id = `toolu_scenario_${round}`;
     yield* session.user("read the file");
     yield* session.append({
-      ...foreign,
       role: "assistant",
-      content: [
-        {
-          type: "toolCall",
-          id: FOREIGN_TOOL_CALL_ID,
-          name: "read",
-          arguments: { path: "notes.txt" },
-        },
-      ],
-      stopReason: "toolUse",
+      content: [{ type: "tool_use", id, name: "read", input: { path: "notes.txt" } }],
     });
-    yield* session.answerToolCalls("NOTES");
     yield* session.append({
-      ...foreign,
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: id, content: [{ type: "text", text: "NOTES" }] },
+      ],
+    });
+    yield* session.append({
       role: "assistant",
       content: [{ type: "text", text: "The file says NOTES." }],
-      stopReason: "stop",
     });
   });
 
@@ -290,12 +420,7 @@ const stdinFrames = Effect.gen(function* () {
 
 const toolRoundTrip = (session: ScenarioSession) =>
   Effect.gen(function* () {
-    const asked = yield* session.say("please tool:read");
-    yield* expect(
-      asked.stopReason === "toolUse" &&
-        asked.content.some((block) => block.type === "toolCall" && block.name === "read"),
-      `expected a read toolCall, got ${asked.stopReason}`,
-    );
+    yield* expectToolCalls(yield* session.say("please tool:read"), ["read"]);
     yield* session.answerToolCalls("FILE-CONTENT");
     return yield* session.call();
   });
@@ -317,25 +442,14 @@ const changedToolsBetweenTurns = (session: ScenarioSession) =>
     yield* session.say("hello");
     yield* session.update((current) => ({ ...current, tools: [tool("read")] }));
     yield* expectDone(yield* session.say("again"), "PORT-OK");
-    // The same two lists whether one process listed twice or two listed once.
     yield* expectToolLists([["read", "bash"], ["read"]]);
   });
 
-const toolCallNames = (message: AssistantMessage): ReadonlyArray<string> =>
-  message.content.flatMap((block) => (block.type === "toolCall" ? [block.name] : []));
-
-const expectToolCalls = (answer: AssistantMessage, names: ReadonlyArray<string>) =>
-  expect(
-    answer.stopReason === "toolUse" &&
-      [...toolCallNames(answer)].sort().join() === [...names].sort().join(),
-    `expected one message calling ${names.join(" and ")}, got ${answer.stopReason}: ${
-      toolCallNames(answer).join() || (answer.errorMessage ?? textOf(answer))
-    }`,
-  );
-
 const scenarios: Record<
   string,
-  (session: ScenarioSession) => Effect.Effect<void, unknown, FileSystem.FileSystem | Path.Path>
+  (
+    session: ScenarioSession,
+  ) => Effect.Effect<void, unknown, FileSystem.FileSystem | Path.Path | Scope.Scope>
 > = {
   "fresh-spawn": (session) =>
     Effect.gen(function* () {
@@ -357,14 +471,10 @@ const scenarios: Record<
   "tool-handoff-parallel": (session) =>
     Effect.gen(function* () {
       const asked = yield* session.say("please tools:read,bash");
-      const names = asked.content.flatMap((block) =>
-        block.type === "toolCall" ? [block.name] : [],
-      );
       yield* expect(
-        asked.stopReason === "toolUse" && names.join() === "read,bash",
-        `expected read and bash toolCalls in one message, got ${asked.stopReason}: ${names.join()}`,
+        toolCallNames(asked).join() === "read,bash",
+        `expected read and bash tool calls in one message, got ${describe(asked)}`,
       );
-      // Each result must reach the call that asked for it.
       yield* session.answerToolCalls((toolName) => `${toolName}-RESULT`);
       yield* expectDone(yield* session.call(), "TOOL-DONE read-RESULT|bash-RESULT");
     }),
@@ -373,32 +483,23 @@ const scenarios: Record<
     Effect.gen(function* () {
       yield* expectToolCalls(yield* session.say("please tools:read,bash"), ["read", "bash"]);
       yield* session.answerToolCalls((toolName) => `${toolName}-RESULT`);
-      // Only one of the two results comes back: the CLI must not be left
-      // waiting on the other.
       yield* session.update((current) => ({
         ...current,
-        messages: current.messages.slice(0, -1),
+        messages: current.messages.map((message, index) =>
+          index === current.messages.length - 1 && message.role === "user"
+            ? { ...message, content: message.content.slice(0, 1) }
+            : message,
+        ),
       }));
-      const answer = yield* session.call();
-      yield* expect(
-        answer.stopReason !== "error" && answer.stopReason !== "aborted",
-        `expected an answer, got ${answer.stopReason}: ${answer.errorMessage ?? ""}`,
-      );
+      yield* expectAnswered(yield* session.call());
     }),
 
   "tool-result-too-large": (session) =>
     Effect.gen(function* () {
       yield* expectToolCalls(yield* session.say("please tool:read"), ["read"]);
-      // One character more than the CLI hands a held call's result over
-      // whole: it would send the model a preview and a file path instead.
       const whole = `${"x".repeat(MCP_MAX_RESULT_SIZE_CHARS)}END`;
       yield* session.answerToolCalls(whole);
-      const answer = yield* session.call();
-      yield* expect(
-        answer.stopReason !== "error" && answer.stopReason !== "aborted",
-        `expected an answer, got ${answer.stopReason}: ${answer.errorMessage ?? ""}`,
-      );
-      // The fresh process got the result in its import, all of it.
+      yield* expectAnswered(yield* session.call());
       const imported = (yield* stdinFrames)
         .flatMap((frame) => frame.content)
         .find((block) => block.type === "tool_result");
@@ -425,62 +526,47 @@ const scenarios: Record<
     Effect.gen(function* () {
       yield* expectDone(yield* session.say("hello"), "PORT-OK");
       yield* session.user("chatter");
-      // A second call of the same session while the first is in flight.
       const first = yield* Effect.forkChild(session.call());
       yield* Effect.sleep("150 millis");
       yield* expectDone(yield* session.call(), "PORT-OK");
       yield* expectDone(yield* Fiber.join(first), "PORT-OK");
-      // The owner's process is still the session's.
       yield* expectDone(yield* session.say("again"), "PORT-OK");
     }),
 
   "parked-cap": (session) =>
     Effect.gen(function* () {
       yield* expectDone(yield* session.say("hello"), "PORT-OK");
-      yield* expectDone(yield* session.say("hello", { sessionId: "scenario-other" }), "PORT-OK");
-      // Parking the other session's process evicted this one's.
+      const other = yield* session.another("You are another scenario.");
+      yield* expectDone(yield* other.say("hello"), "PORT-OK");
       yield* expectDone(yield* session.say("again"), "PORT-OK");
     }),
 
   "tool-abandoned": (session) =>
     Effect.gen(function* () {
       yield* session.say("please tool:read");
-      // pi moves on without answering the tool call.
       yield* expectDone(yield* session.say("never mind"), "PORT-OK");
       yield* Effect.sleep("300 millis");
-    }),
-
-  "no-session-tool": (session) =>
-    Effect.gen(function* () {
-      // No pi session: nothing to route a held call back to.
-      const asked = yield* session.say("please tool:read", { sessionId: "" });
-      yield* expect(asked.stopReason === "toolUse", `expected toolUse, got ${asked.stopReason}`);
-      yield* session.answerToolCalls("FILE-CONTENT");
-      yield* expectDone(yield* session.call({ sessionId: "" }), "PORT-OK");
     }),
 
   "changed-history": (session) =>
     Effect.gen(function* () {
       yield* session.say("hello");
-      // A branch edit: the first user message is no longer what was sent.
+      yield* session.say("again");
       yield* session.update((current) => ({
         ...current,
         messages: current.messages.map((message, index) =>
-          index === 0 && message.role === "user"
-            ? { ...message, content: "hello, edited" }
+          index === 1 && message.role === "assistant"
+            ? { ...message, content: [{ type: "text", text: "PORT-OK, edited" }] }
             : message,
         ),
       }));
-      yield* expectDone(yield* session.say("again"), "PORT-OK");
+      yield* expectDone(yield* session.say("once more"), "PORT-OK");
     }),
 
   "changed-prompt": (session) =>
     Effect.gen(function* () {
       yield* session.say("hello");
-      yield* session.update((current) => ({
-        ...current,
-        systemPrompt: "You are a different scenario.",
-      }));
+      yield* session.update((current) => ({ ...current, system: "You are a different scenario." }));
       yield* expectDone(yield* session.say("again"), "PORT-OK");
     }),
 
@@ -490,11 +576,7 @@ const scenarios: Record<
   "changed-tools-handoff": (session) =>
     Effect.gen(function* () {
       yield* session.say("please tool:read");
-      // pi's tool run changed the active tools before its result came back.
-      yield* session.update((current) => ({
-        ...current,
-        tools: [...current.tools, tool("grep")],
-      }));
+      yield* session.update((current) => ({ ...current, tools: [...current.tools, tool("grep")] }));
       yield* session.answerToolCalls("FILE-CONTENT");
       yield* expectDone(yield* session.call(), "TOOL-DONE FILE-CONTENT");
       yield* expectToolLists([
@@ -503,44 +585,32 @@ const scenarios: Record<
       ]);
     }),
 
-  "foreign-provider": (session) =>
-    Effect.gen(function* () {
-      const first = yield* session.say("hello");
-      yield* session.user("asked of another provider");
-      yield* session.append({
-        ...first,
-        api: "anthropic-messages",
-        provider: "anthropic",
-        content: [{ type: "text", text: "answered elsewhere" }],
-      });
-      yield* expectDone(yield* session.say("back again"), "PORT-OK");
-    }),
-
   "thinking-change": (session) =>
     Effect.gen(function* () {
       yield* session.say("hello");
-      yield* expectDone(yield* session.say("think harder", { reasoning: "high" }), "PORT-OK");
+      yield* expectDone(yield* session.say("think harder", { effort: "high" }), "PORT-OK");
     }),
 
   "thinking-refused": (session) =>
     Effect.gen(function* () {
       yield* session.say("hello");
-      yield* expectDone(yield* session.say("think harder", { reasoning: "high" }), "PORT-OK");
+      yield* expectDone(yield* session.say("think harder", { effort: "high" }), "PORT-OK");
     }),
 
   "abort-mid-stream": (session) =>
     Effect.gen(function* () {
       const controller = new AbortController();
-      // Abort once the first text has reached pi.
-      const answer = yield* session.say("hang", { signal: controller.signal }, (event) => {
-        if (event.type === "text_delta") controller.abort();
+      const answer = yield* session.say("hang", {
+        signal: controller.signal,
+        onEvent: (event) => {
+          if (event.type === "content_block_delta" && event.delta.type === "text_delta")
+            controller.abort();
+        },
       });
-      yield* expectError(answer, "aborted", "Request aborted");
       yield* expect(
-        textOf(answer).includes("PARTIAL"),
-        "expected the aborted message to keep what was already streamed",
+        answer._tag === "Aborted" && textOf(answer.content).includes("PARTIAL"),
+        `expected an abort after the first text, got ${describe(answer)}`,
       );
-      // The process is retired in the background, after `aborted`.
       yield* Effect.sleep("400 millis");
     }),
 
@@ -551,11 +621,8 @@ const scenarios: Record<
         Effect.andThen(Effect.sync(() => controller.abort())),
         Effect.forkChild,
       );
-      yield* expectError(
-        yield* session.say("hello", { signal: controller.signal }),
-        "aborted",
-        "Request aborted",
-      );
+      const answer = yield* session.say("hello", { signal: controller.signal });
+      yield* expect(answer._tag === "Aborted", `expected an abort, got ${describe(answer)}`);
       yield* Effect.sleep("400 millis");
     }),
 
@@ -563,16 +630,13 @@ const scenarios: Record<
     Effect.gen(function* () {
       const controller = new AbortController();
       controller.abort();
-      yield* expectError(
-        yield* session.say("hello", { signal: controller.signal }),
-        "aborted",
-        "Request aborted",
-      );
+      const answer = yield* session.say("hello", { signal: controller.signal });
+      yield* expect(answer._tag === "Aborted", `expected an abort, got ${describe(answer)}`);
     }),
 
   "inactivity-timeout": (session) =>
     Effect.gen(function* () {
-      yield* expectError(yield* session.say("hang"), "error", "timed out");
+      yield* expectError(yield* session.say("hang"), "timeout_error", "Claude CLI");
       yield* Effect.sleep("300 millis");
     }),
 
@@ -583,52 +647,39 @@ const scenarios: Record<
 
   "structured-import": (session) =>
     Effect.gen(function* () {
-      yield* foreignToolExchange(session);
-      // Keepalive is off, so this call imports the whole history afresh.
+      yield* finishedToolExchange(session, 0);
       yield* expectDone(yield* session.say("and now?"), "PORT-OK");
-      const frames = yield* stdinFrames;
-      const imported = frames.slice(-5);
+      const imported = (yield* stdinFrames).slice(-5);
       yield* expect(
         imported.map((frame) => `${frame.type}${frame.held ? ":held" : ""}`).join(" ") ===
           "user:held assistant user:held assistant user",
-        `expected the history as five ordered messages, got ${JSON.stringify(frames.map((frame) => [frame.type, frame.held]))}`,
+        `expected the history as five ordered messages, got ${JSON.stringify(imported.map((frame) => [frame.type, frame.held]))}`,
       );
       const [, call, result] = imported;
       const toolUse = call?.content.find((block) => block.type === "tool_use");
       const toolResult = result?.content.find((block) => block.type === "tool_result");
       yield* expect(
         toolUse?.name === "mcp__custom-tools__read" &&
-          toolUse.id !== undefined &&
-          toolUse.id !== FOREIGN_TOOL_CALL_ID &&
-          isClaudeToolUseId(toolUse.id) &&
+          toolUse.id === "toolu_scenario_0" &&
           toolResult?.tool_use_id === toolUse.id,
-        `expected the foreign tool call id replaced by one valid id on both sides, got ${JSON.stringify([toolUse, toolResult])}`,
+        `expected the tool call under its CLI name with the client's id on both sides, got ${JSON.stringify([toolUse, toolResult])}`,
       );
       yield* expect(
-        call?.model === "claude-haiku-4-5",
+        call?.model === MODEL,
         `expected the replayed assistant message to name the process's model, got ${call?.model}`,
-      );
-      // pi's own messages keep the id pi stored.
-      yield* expect(
-        JSON.stringify(yield* session.messages).includes(FOREIGN_TOOL_CALL_ID),
-        "expected pi's history to keep its own tool call id",
       );
     }),
 
   "structured-import-long": (session) =>
     Effect.gen(function* () {
-      // Twenty finished tool rounds: twenty-one held user messages, each of
-      // which the CLI must confirm before the next is written.
-      for (let round = 0; round < 20; round++) yield* foreignToolExchange(session);
+      for (let round = 0; round < 20; round++) yield* finishedToolExchange(session, round);
       yield* expectDone(yield* session.say("and now?"), "PORT-OK");
     }),
 
   "signed-thinking-replay": (session) =>
     Effect.gen(function* () {
-      // The stub's thinking is signed "STUB-SIGNATURE".
       yield* expectDone(yield* session.say("think about it"), "PORT-OK");
-      // Unchanged history into a fresh process: the block goes back signed.
-      yield* expectDone(yield* session.say("first follow-up"), "PORT-OK");
+      yield* expectDone(yield* session.say("follow-up"), "PORT-OK");
       const replayed = (yield* stdinFrames).filter((frame) => frame.type === "assistant");
       yield* expect(
         replayed.length === 1 &&
@@ -637,96 +688,63 @@ const scenarios: Record<
           replayed[0].content[0].signature === "STUB-SIGNATURE",
         `expected the thinking block replayed with its signature, got ${JSON.stringify(replayed)}`,
       );
-      // pi's message is edited (as an extension or a branch edit would): the
-      // signature no longer belongs to it.
-      yield* session.update((current) => ({
-        ...current,
-        messages: current.messages.map((message, index) =>
-          index === 1 && message.role === "assistant"
-            ? {
-                ...message,
-                content: message.content.map((block) =>
-                  block.type === "text" ? { ...block, text: "PORT-OK, edited" } : block,
-                ),
-              }
-            : message,
-        ),
-      }));
-      yield* expectDone(yield* session.say("second follow-up"), "PORT-OK");
-      const afterEdit = (yield* stdinFrames).filter((frame) => frame.type === "assistant").slice(1);
-      yield* expect(
-        afterEdit.length === 2 &&
-          afterEdit[0]?.content[0]?.type === "text" &&
-          afterEdit[0].content[0].text === "STUB-THOUGHT" &&
-          !JSON.stringify(afterEdit[0]).includes("STUB-SIGNATURE"),
-        `expected the edited message's thinking as plain text without a signature, got ${JSON.stringify(afterEdit)}`,
-      );
-      // The untouched later message keeps nothing to sign: it had no thinking.
-      yield* expect(
-        afterEdit[1]?.content.every((block) => block.type === "text") === true,
-        `expected the second assistant message as text, got ${JSON.stringify(afterEdit[1])}`,
-      );
     }),
 
   "structured-import-refused": (session) =>
     Effect.gen(function* () {
-      yield* foreignToolExchange(session);
-      yield* expectDone(yield* session.say("and now?"), "PORT-OK");
+      yield* finishedToolExchange(session, 0);
+      yield* expectError(
+        yield* session.say("and now?"),
+        "api_error",
+        "did not take the conversation",
+      );
       yield* Effect.sleep("300 millis");
     }),
 
   "process-dies": (session) =>
     Effect.gen(function* () {
       const answer = yield* session.say("die");
-      yield* expectError(answer, "error", "simulated crash");
-      yield* expectError(answer, "error", "code 3");
+      yield* expectError(answer, "api_error", "simulated crash");
+      yield* expectError(answer, "api_error", "code 3");
       yield* Effect.sleep("200 millis");
     }),
 
   "usage-credits-guard": (session) =>
     Effect.gen(function* () {
-      yield* expectError(yield* session.say("overage"), "error", "billing");
+      yield* expectError(yield* session.say("overage"), "billing_error", "usage credits");
       yield* Effect.sleep("200 millis");
     }),
 
   "usage-credits-allowed": (session) =>
     Effect.gen(function* () {
-      const answer = yield* session.say("overage");
-      yield* expectDone(answer, "PORT-OK");
-      const status = answer.diagnostics?.find(
-        (diagnostic) => diagnostic.type === RATE_LIMIT_DIAGNOSTIC,
-      );
-      yield* expect(
-        status?.details?.isUsingOverage === true,
-        `expected the usage-credit status on pi's message, got ${JSON.stringify(answer.diagnostics)}`,
-      );
+      yield* expectDone(yield* session.say("overage"), "PORT-OK");
     }),
 
   "usage-credits-after-handoff": (session) =>
     Effect.gen(function* () {
-      // The status of the call that asked for the tool arrives after its
-      // message_stop, so after this episode has handed the call to pi.
       yield* expectToolCalls(yield* session.say("tool:read overage"), ["read"]);
       yield* session.answerToolCalls("CONTENT");
-      // The tool result is not sent: nothing more is charged.
-      yield* expectError(yield* session.call(), "error", "billing");
+      const answer = yield* session.call();
+      yield* expectError(answer, "billing_error", "usage credits");
+      yield* expect(
+        answer._tag === "Error" && answer.status === 402,
+        `expected the error before the stream started, as a 402, got ${describe(answer)}`,
+      );
       yield* Effect.sleep("200 millis");
     }),
 
   "model-refusal": (session) =>
     Effect.gen(function* () {
       const answer = yield* session.say("refuse");
-      yield* expectError(answer, "error", "STUB-REFUSAL");
       yield* expect(
-        answer.rawStopReason === "refusal",
-        `expected the raw stop reason, got ${answer.rawStopReason}`,
+        answer._tag === "Message" && answer.stopReason === "refusal",
+        `expected the refusal as the stop reason, got ${describe(answer)}`,
       );
-      yield* Effect.sleep("200 millis");
     }),
 
   "stream-mismatch": (session) =>
     Effect.gen(function* () {
-      yield* expectError(yield* session.say("mismatch"), "error", "stream was inconsistent");
+      yield* expectError(yield* session.say("mismatch"), "api_error", "stream was inconsistent");
       yield* Effect.sleep("200 millis");
     }),
 
@@ -734,11 +752,14 @@ const scenarios: Record<
     Effect.gen(function* () {
       const answer = yield* session.say("tool:read unicode-escapes");
       yield* expectToolCalls(answer, ["read"]);
-      const call = answer.content.find((block) => block.type === "toolCall");
+      const call =
+        answer._tag === "Message"
+          ? answer.content.find((block) => block.type === "tool_use")
+          : undefined;
       yield* expect(
-        call?.type === "toolCall" &&
-          call.arguments.path === String.raw`\u0041\u0000\uD800\uD83D\uDE00.txt`,
-        "expected pi to receive all literal Unicode escapes from the stream",
+        call?.type === "tool_use" &&
+          call.input.path === String.raw`\u0041\u0000\uD800\uD83D\uDE00.txt`,
+        `expected the client to receive all literal Unicode escapes from the stream, got ${JSON.stringify(call)}`,
       );
       yield* session.answerToolCalls("CONTENT");
       yield* expectDone(yield* session.call(), "TOOL-DONE CONTENT");
@@ -749,39 +770,23 @@ const scenarios: Record<
       const answer = yield* session.say("think");
       yield* expectDone(answer, "PORT-OK");
       yield* expect(
-        answer.responseId?.startsWith("msg_stub_") === true && answer.rawStopReason === "end_turn",
-        `expected the API message id and raw stop reason, got ${answer.responseId} ${answer.rawStopReason}`,
+        answer._tag === "Message" && answer.id.startsWith("msg_stub_"),
+        `expected the API message id, got ${describe(answer)}`,
+      );
+      const thinking = answer._tag === "Message" ? answer.content[0] : undefined;
+      yield* expect(
+        thinking?.type === "thinking" && thinking.signature === "STUB-SIGNATURE",
+        `expected the signed thinking block first, got ${JSON.stringify(thinking)}`,
       );
       yield* expect(
-        answer.usage.cacheWrite1h === 7 && answer.usage.reasoning === 2,
-        `expected the usage breakdown, got ${JSON.stringify(answer.usage)}`,
+        answer._tag === "Message" && answer.usage.output_tokens === 3,
+        `expected the usage, got ${answer._tag === "Message" ? JSON.stringify(answer.usage) : describe(answer)}`,
       );
-      const types = (answer.diagnostics ?? []).map((diagnostic) => diagnostic.type);
-      // Signed thinking is conversation content: it stays off `diagnostics`,
-      // which pi's bug report collects without asking.
-      yield* expect(
-        types.length === 1 &&
-          types[0] === RATE_LIMIT_DIAGNOSTIC &&
-          readSignedThinking(answer) !== undefined,
-        `expected the limit status as the one diagnostic and signed thinking beside it, got ${JSON.stringify(types)}`,
-      );
-      // Haiku 4.5 thinks on a budget: it has no effort to report.
-      yield* expect(
-        answer.providerThinkingLevel === undefined,
-        `expected no provider thinking level, got ${answer.providerThinkingLevel}`,
-      );
-    }),
-
-  "session-retire": (session) =>
-    Effect.gen(function* () {
-      yield* expectDone(yield* session.say("hello"), "PORT-OK");
-      yield* session.retireSession;
-      yield* expectDone(yield* session.say("again"), "PORT-OK");
     }),
 
   "turn-fails": (session) =>
     Effect.gen(function* () {
-      yield* expectError(yield* session.say("failturn"), "error", "stub: the turn failed");
+      yield* expectError(yield* session.say("failturn"), "api_error", "stub: the turn failed");
       yield* Effect.sleep("200 millis");
     }),
 
@@ -789,20 +794,6 @@ const scenarios: Record<
     Effect.gen(function* () {
       yield* session.say("hello");
       yield* Effect.sleep("900 millis");
-      yield* expectDone(yield* session.say("again"), "PORT-OK");
-    }),
-
-  "no-session": (session) =>
-    Effect.gen(function* () {
-      yield* expectDone(yield* session.say("hello", { sessionId: undefined }), "PORT-OK");
-      yield* Effect.sleep("200 millis");
-    }),
-
-  "lifecycle-retire": (session) =>
-    Effect.gen(function* () {
-      yield* session.say("hello");
-      // What `session_compact`, `model_select` and the rest do.
-      yield* session.retireParked;
       yield* expectDone(yield* session.say("again"), "PORT-OK");
     }),
 
@@ -815,7 +806,6 @@ const scenarios: Record<
         !argv.includes("--settings"),
         `expected no --settings: host settings come from managed policy only, got ${JSON.stringify(argv)}`,
       );
-      // Empty arguments must survive the launch: a shell would drop them.
       yield* expect(
         after("--tools") === "" && after("--setting-sources") === "",
         `expected --tools "" and --setting-sources "", got ${JSON.stringify(argv)}`,
@@ -832,8 +822,6 @@ const scenarios: Record<
         "expected session persistence off and a strict MCP config",
       );
       const seen = yield* readStubFile("env.json");
-      // The host's own isolation setting is overridden for the child only,
-      // and its account selection is kept.
       yield* expect(
         seen.includes('"disableClaudeMds":"1"') &&
           seen.includes('"secureStorageDir":"/account/selected"'),
@@ -843,13 +831,11 @@ const scenarios: Record<
 
   live: (session) =>
     Effect.gen(function* () {
-      const asked = yield* session.say(
-        'Call the read tool once with path "a.txt". After its result, answer with the single word DONE.',
-      );
-      yield* expect(
-        asked.stopReason === "toolUse" &&
-          asked.content.some((block) => block.type === "toolCall" && block.name === "read"),
-        `expected a read toolCall from the model, got ${asked.stopReason}: ${asked.errorMessage ?? textOf(asked)}`,
+      yield* expectToolCalls(
+        yield* session.say(
+          'Call the read tool once with path "a.txt". After its result, answer with the single word DONE.',
+        ),
+        ["read"],
       );
       yield* session.answerToolCalls("the file says: hello");
       yield* expectDone(yield* session.call(), "");
@@ -858,35 +844,31 @@ const scenarios: Record<
 
   "live-structured-import": (session) =>
     Effect.gen(function* () {
-      const asked = yield* session.say(
-        'Think briefly, then call the read tool once with path "a.txt". After its result, answer with the single word DONE.',
-        { reasoning: "low" },
-      );
-      yield* expectToolCalls(asked, ["read"]);
-      yield* Console.log(
-        `  signed thinking blocks stored on pi's message: ${readSignedThinking(asked)?.blocks.length ?? 0}`,
+      yield* expectToolCalls(
+        yield* session.say(
+          'Think briefly, then call the read tool once with path "a.txt". After its result, answer with the single word DONE.',
+          { effort: "low" },
+        ),
+        ["read"],
       );
       yield* session.answerToolCalls("the file says: hello");
-      // No process to continue on: the history, open tool call and signed
-      // thinking included, goes into a fresh one as messages.
-      yield* session.retireParked;
-      yield* expectDone(yield* session.call({ reasoning: "low" }), "");
-      yield* session.retireParked;
+      yield* restartServer;
+      yield* expectDone(yield* session.call({ effort: "low" }), "");
+      yield* restartServer;
       yield* expectDone(
-        yield* session.say("Answer with the single word OK.", {
-          reasoning: "low",
-        }),
+        yield* session.say("Answer with the single word OK.", { effort: "low" }),
         "",
       );
     }),
 
   "live-parallel-tools": (session) =>
     Effect.gen(function* () {
-      const asked = yield* session.say(
-        'In one response, call both tools in parallel: read with path "a.txt" and bash with path "b.txt". Do not wait for one result before making the other call. After both results, reply with exactly: read=<the read result> bash=<the bash result>',
+      yield* expectToolCalls(
+        yield* session.say(
+          'In one response, call both tools in parallel: read with path "a.txt" and bash with path "b.txt". Do not wait for one result before making the other call. After both results, reply with exactly: read=<the read result> bash=<the bash result>',
+        ),
+        ["read", "bash"],
       );
-      yield* expectToolCalls(asked, ["read", "bash"]);
-      // Distinct results: each must reach the call that asked for it.
       yield* session.answerToolCalls((toolName) => (toolName === "read" ? "ALPHA-17" : "BRAVO-42"));
       const answer = yield* session.call();
       yield* expectDone(answer, "read=ALPHA-17");
@@ -896,7 +878,6 @@ const scenarios: Record<
   "live-tools-change": (session) =>
     Effect.gen(function* () {
       yield* expectDone(yield* session.say("Answer with the single word OK."), "");
-      // A tool added between turns.
       yield* session.update((current) => ({
         ...current,
         tools: [...current.tools, tool("lookup")],
@@ -907,7 +888,6 @@ const scenarios: Record<
         ),
         ["lookup"],
       );
-      // A tool added while the lookup call is open.
       yield* session.update((current) => ({
         ...current,
         tools: [...current.tools, tool("fetch")],
@@ -916,10 +896,6 @@ const scenarios: Record<
       yield* expectToolCalls(yield* session.call(), ["fetch"]);
       yield* session.answerToolCalls("fetch-result");
       yield* expectDone(yield* session.call(), "DONE");
-      // A tool removed between turns. Only that the process takes the change
-      // is checked here: a model asked about a tool it has just used answers
-      // from the conversation, not from its tool definitions. What the CLI
-      // offers after a removal is the spike's to show (`list-removed`).
       yield* session.update((current) => ({
         ...current,
         tools: current.tools.filter((each) => each.name !== "fetch"),
@@ -933,7 +909,7 @@ const scenarios: Record<
       const seen = yield* readStubFile("env.json");
       yield* expect(
         seen.includes('"command":"claude-alt"') &&
-          seen.includes('"configDir":"/tmp/pi-claude-scenario-config"'),
+          seen.includes('"configDir":"/tmp/fx-claude-scenario-config"'),
         `expected claude-alt with the configured CLAUDE_CONFIG_DIR, got ${seen}`,
       );
     }),
@@ -952,14 +928,12 @@ const scenarios: Record<
           seen.includes('"disableCompact":"1"'),
         `expected the child-only environment, got ${seen}`,
       );
-      // pi owns retries, whatever the host's environment asks for.
       yield* expect(
         seen.includes('"maxRetries":"0"') &&
           seen.includes('"retryWatchdog":null') &&
           seen.includes('"disableNonessentialTraffic":"1"'),
         `expected no CLI retries and no non-essential traffic, got ${seen}`,
       );
-      // No other model provider, and nothing of the CLI's own in pi's requests.
       yield* expect(
         seen.includes('"providerSwitches":[]') &&
           seen.includes('"extraBody":null') &&
@@ -986,25 +960,47 @@ const stagedPromptDirectory = Effect.gen(function* () {
   return path.dirname(argv[argv.indexOf("--system-prompt-file") + 1] ?? "");
 });
 
-/** `session_shutdown`: disposing ends the parked process and removes the directory. */
+const noModels = { list: async () => [] };
+
+/** A runtime and a server on a free port over it; both end with the scope. */
+const serve = (runtime: ProviderRuntime) =>
+  Effect.acquireRelease(
+    Effect.promise(() => startMessagesServer(0, runtime, noModels, () => undefined)),
+    (server) => Effect.promise(() => server.close().then(() => runtime.dispose())),
+  );
+
+/** Where the session sends its requests; a restart points it at a new server. */
+const scenarioBaseUrl = Ref.makeUnsafe("");
+
+/** A server restart: every process ends, and the next call imports the conversation afresh. */
+const restartServer = Effect.gen(function* () {
+  const server = yield* serve(startProviderRuntime(providerLayerWith(yield* scenarioConfigLayer)));
+  yield* Ref.set(scenarioBaseUrl, server.baseUrl);
+});
+
+/** Stopping the server ends the parked process and removes the directory. */
 const shutdownScenario = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const runtime = startProviderRuntime();
-  const session = yield* scenarioSession(runtime);
+  const server = yield* Effect.promise(() =>
+    startMessagesServer(0, runtime, noModels, () => undefined),
+  );
+  yield* Ref.set(scenarioBaseUrl, server.baseUrl);
+  const session = yield* scenarioSession(scenarioBaseUrl);
   yield* expectDone(yield* session.say("hello"), "PORT-OK");
   const directory = yield* stagedPromptDirectory;
   yield* expect(
     yield* fs.exists(directory),
     `expected the runtime directory ${directory} to exist while the runtime is up`,
   );
-  yield* Effect.promise(() => runtime.dispose());
+  yield* Effect.promise(() => server.close().then(() => runtime.dispose()));
   yield* expect(
     !(yield* fs.exists(directory)),
     `expected the runtime directory ${directory} to be removed on dispose`,
   );
 });
 
-/** A layer that fails to build: every call still gets its `error` event. */
+/** A layer that fails to build: every call still gets its error. */
 const layerBuildFailureScenario = Effect.gen(function* () {
   const runtime = startProviderRuntime(
     providerLayer.pipe(
@@ -1013,7 +1009,9 @@ const layerBuildFailureScenario = Effect.gen(function* () {
       ),
     ),
   );
-  const session = yield* scenarioSession(runtime);
+  const server = yield* serve(runtime);
+  yield* Ref.set(scenarioBaseUrl, server.baseUrl);
+  const session = yield* scenarioSession(scenarioBaseUrl);
   for (const text of ["hello", "again"])
     yield* expectError(
       yield* session.say(text).pipe(
@@ -1027,10 +1025,9 @@ const layerBuildFailureScenario = Effect.gen(function* () {
             ),
         }),
       ),
-      "error",
+      "api_error",
       "the provider layer cannot build",
     );
-  yield* Effect.promise(() => runtime.dispose());
 });
 
 /**
@@ -1068,9 +1065,8 @@ const runScenario = (name: string) => {
       }),
     );
   return Effect.gen(function* () {
-    const runtime = startProviderRuntime(providerLayerWith(yield* scenarioConfigLayer));
-    const session = yield* scenarioSession(runtime);
-    yield* scenario(session).pipe(Effect.ensuring(Effect.promise(() => runtime.dispose())));
+    yield* restartServer;
+    yield* scenario(yield* scenarioSession(scenarioBaseUrl));
   });
 };
 
@@ -1079,6 +1075,7 @@ const main = Effect.gen(function* () {
   yield* Console.log(`scenario ${name}`);
   yield* runScenario(name);
 }).pipe(
+  Effect.scoped,
   Effect.tapError((error) =>
     Console.error(`scenario FAILED: ${error instanceof Error ? error.message : String(error)}`),
   ),

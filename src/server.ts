@@ -1,18 +1,16 @@
 /**
- * The provider as an Anthropic Messages API server on loopback, for clients
- * that are not pi, such as fx.
+ * The Anthropic Messages API on loopback, served by Claude CLI processes.
  *
- * A second host beside `index.ts`: it serves the same episodes through the
- * same `ProviderRuntime.startEpisode`, so the process pool, the held tool
- * calls and the history import behave exactly as they do for pi. This
- * module only translates: a request is decoded into a pi model call
- * (`messages-request.ts`) and pi's stream is encoded as the reply
- * (`messages-reply.ts`).
+ * | Route               | Reply                                             |
+ * | ------------------- | ------------------------------------------------- |
+ * | `POST /v1/messages` | One model call; events with `stream`, else JSON   |
+ * | `GET /v1/models`    | The account's models, as Claude Code lists them   |
  *
- * | Route              | Reply                                              |
- * | ------------------ | -------------------------------------------------- |
- * | `POST /v1/messages`| One model call; events with `stream`, else JSON    |
- * | `GET /v1/models`   | The account's models, as Claude Code lists them    |
+ * A request is decoded once (`src/messages.ts`) and served by one episode
+ * (`src/provider-runtime.ts`). The status is chosen when the reply starts: a
+ * request that fails before the model streams anything gets the error's
+ * status and JSON body, as the API answers one; once events flow, a failure
+ * is an `error` event, as the API sends one mid-stream.
  *
  * The server listens on 127.0.0.1 only and asks for no key: any local
  * process can spend the subscription through it, as it can through `claude`.
@@ -20,26 +18,16 @@
 
 import { randomUUID } from "node:crypto";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
-import {
-  type Api,
-  type AssistantMessageEvent,
-  createAssistantMessageEventStream,
-  type Model,
-} from "@earendil-works/pi-ai";
+import type { AddressInfo, Socket } from "node:net";
 import { Result } from "effect";
-import type { ProviderRuntime } from "../provider-runtime.ts";
-import { decodeMessagesCall } from "./messages-request.ts";
-import {
-  createMessagesStreamEncoder,
-  type MessagesError,
-  messagesErrorOf,
-  messagesReplyMessage,
-} from "./messages-reply.ts";
+import type { AccountModel } from "./account-models.ts";
+import type { ApiError } from "./api-error.ts";
+import { decodeMessagesCall } from "./messages.ts";
+import type { ProviderRuntime } from "./provider-runtime.ts";
 
-/** The models the server offers; `GET /v1/models` lists them and a call names one. */
+/** The models the server lists; a request may name any model the CLI takes. */
 export interface ModelCatalogue {
-  readonly list: () => Promise<ReadonlyArray<Model<Api>>>;
+  readonly list: () => Promise<ReadonlyArray<AccountModel>>;
 }
 
 /** A running server. */
@@ -53,12 +41,17 @@ export interface MessagesServer {
 /** A request body larger than this is refused; images are the large part. */
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
-type Reply = (status: number, body: unknown) => void;
+type Reply = (status: number, body: unknown, headers?: Readonly<Record<string, string>>) => void;
 
-const errorBody = (error: Pick<MessagesError, "type" | "message">, requestId: string) => ({
+const errorBody = (error: Pick<ApiError, "type" | "message">, requestId: string) => ({
   type: "error",
   error: { type: error.type, message: error.message },
   request_id: requestId,
+});
+
+const invalidRequest = (message: string): Pick<ApiError, "type" | "message"> => ({
+  type: "invalid_request_error",
+  message,
 });
 
 const readBody = (request: http.IncomingMessage): Promise<Result.Result<string, string>> =>
@@ -87,120 +80,89 @@ const parseJson = (text: string): Result.Result<unknown, string> => {
   }
 };
 
-/**
- * Serve one `POST /v1/messages`. The reply's status is chosen at the first
- * pi event: a call that fails before the model starts answers with the
- * error's status and JSON body; once events flow, a failure is an `error`
- * event, as the API sends one mid-stream.
- */
+const sse = (event: { readonly type: string }): string =>
+  `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+
+/** Serve one `POST /v1/messages`. */
 async function serveMessages(
   request: http.IncomingMessage,
   response: http.ServerResponse,
   requestId: string,
   runtime: ProviderRuntime,
-  catalogue: ModelCatalogue,
   reply: Reply,
   note: (fields: Record<string, string | number>) => void,
 ): Promise<void> {
   const body = await readBody(request);
-  if (Result.isFailure(body))
-    return reply(
-      400,
-      errorBody({ type: "invalid_request_error", message: body.failure }, requestId),
-    );
+  if (Result.isFailure(body)) return reply(413, errorBody(invalidRequest(body.failure), requestId));
   const json = parseJson(body.success);
   if (Result.isFailure(json))
     return reply(
       400,
-      errorBody(
-        { type: "invalid_request_error", message: `The body is not JSON: ${json.failure}` },
-        requestId,
-      ),
+      errorBody(invalidRequest(`The body is not JSON: ${json.failure}`), requestId),
     );
-  const call = decodeMessagesCall(json.success);
-  if (Result.isFailure(call))
-    return reply(
-      400,
-      errorBody({ type: "invalid_request_error", message: call.failure.message }, requestId),
-    );
+  const decoded = decodeMessagesCall(json.success);
+  if (Result.isFailure(decoded))
+    return reply(400, errorBody(invalidRequest(decoded.failure.message), requestId));
+  const call = decoded.success;
+  note({
+    model: call.modelId,
+    conversation: call.conversation,
+    thinking: call.thinking.kind === "enabled" ? call.thinking.effort : "off",
+  });
 
+  /**
+   * A client that hangs up before the answer ends abandons the episode. The
+   * response ends with the `message_stop` event, so a client that hangs up on
+   * reading it, as fx does, has the whole answer and abandons nothing.
+   */
   const abort = new AbortController();
   response.on("close", () => {
     if (!response.writableFinished) abort.abort();
   });
-
-  const models = await catalogue.list();
-  const model = models.find((each) => each.id === call.success.modelId);
-  if (model === undefined)
-    return reply(
-      404,
-      errorBody(
-        {
-          type: "invalid_request_error",
-          message: `model ${call.success.modelId} is not one of this Claude account's models: ${models.map((each) => each.id).join(", ")}. GET /v1/models lists them.`,
-        },
-        requestId,
-      ),
-    );
-  note({
-    model: model.id,
-    session: call.success.sessionId,
-    reasoning: call.success.reasoning ?? "off",
-  });
-
-  const piStream = createAssistantMessageEventStream();
-  runtime.startEpisode(piStream, model, call.success.context, {
-    sessionId: call.success.sessionId,
-    ...(call.success.reasoning === undefined ? {} : { reasoning: call.success.reasoning }),
-    signal: abort.signal,
-  });
-
-  const settle = (event: AssistantMessageEvent): void => {
-    if (event.type === "done") note({ stop: event.reason });
-    if (event.type === "error") note({ stop: event.reason, error: event.error.errorMessage ?? "" });
-  };
-
-  if (call.success.reply === "message") {
-    for await (const event of piStream) {
-      settle(event);
-      if (event.type === "done") return reply(200, messagesReplyMessage(event.message, requestId));
-      if (event.type === "error") {
-        if (event.reason === "aborted") return;
-        const error = messagesErrorOf(event.error);
-        return reply(error.status, errorBody(error, requestId));
-      }
-    }
-    return;
-  }
-
-  const encoder = createMessagesStreamEncoder(requestId);
-  for await (const event of piStream) {
-    settle(event);
-    if (!response.headersSent) {
-      if (event.type === "error") {
-        if (event.reason === "aborted") return;
-        const error = messagesErrorOf(event.error);
-        return reply(error.status, errorBody(error, requestId));
-      }
+  const emit = (events: ReadonlyArray<{ readonly type: string }>): void => {
+    if (call.reply === "message" || events.length === 0) return;
+    if (!response.headersSent)
       response.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
         "request-id": requestId,
       });
+    for (const event of events) {
+      response.write(sse(event));
+      if (event.type === "message_stop") response.end();
     }
-    for (const wire of encoder.encode(event))
-      response.write(
-        `event: ${wire.type}\ndata: ${JSON.stringify(wire.type === "error" ? { ...wire, request_id: requestId } : wire)}\n\n`,
-      );
+  };
+
+  const outcome = await runtime.serve(
+    call,
+    `msg_${requestId.slice("req_".length)}`,
+    emit,
+    abort.signal,
+  );
+  switch (outcome._tag) {
+    case "Aborted":
+      return;
+    case "Completed":
+      note({ stop: outcome.message.stop_reason });
+      return call.reply === "message" ? reply(200, outcome.message) : undefined;
+    case "Failed": {
+      const { error } = outcome;
+      note({ status: error.status, error: error.message });
+      if (!response.headersSent)
+        return reply(error.status, errorBody(error, requestId), {
+          "x-should-retry": String(error.shouldRetry),
+        });
+      response.write(sse(errorBody(error, requestId)));
+      return void response.end();
+    }
   }
-  response.end();
 }
 
 /**
  * Listen on `127.0.0.1:port` and serve Messages API calls on `runtime`.
  *
  * @param port - 0 picks a free port; `baseUrl` names the one chosen.
- * @param log - One line per request: its id, route, status, model, session, stop reason and duration.
+ * @param log - One line per request: its id, route, status, model, conversation, stop reason and duration.
  */
 export function startMessagesServer(
   port: number,
@@ -208,16 +170,20 @@ export function startMessagesServer(
   catalogue: ModelCatalogue,
   log: (line: string) => void,
 ): Promise<MessagesServer> {
-  const sockets = new Set<import("node:net").Socket>();
+  const sockets = new Set<Socket>();
   const server = http.createServer((request, response) => {
     const requestId = `req_${randomUUID().replaceAll("-", "")}`;
     const startedAt = Date.now();
     const fields: Record<string, string | number> = {};
     const note = (more: Record<string, string | number>) => Object.assign(fields, more);
-    const reply: Reply = (status, body) => {
+    const reply: Reply = (status, body, headers = {}) => {
       if (response.headersSent) return void response.end();
       response
-        .writeHead(status, { "content-type": "application/json", "request-id": requestId })
+        .writeHead(status, {
+          "content-type": "application/json",
+          "request-id": requestId,
+          ...headers,
+        })
         .end(JSON.stringify(body));
     };
     response.on("close", () => {
@@ -232,14 +198,14 @@ export function startMessagesServer(
     const path = (request.url ?? "").split("?")[0];
     const served =
       request.method === "POST" && path === "/v1/messages"
-        ? serveMessages(request, response, requestId, runtime, catalogue, reply, note)
+        ? serveMessages(request, response, requestId, runtime, reply, note)
         : request.method === "GET" && path === "/v1/models"
           ? catalogue.list().then((models) =>
               reply(200, {
                 data: models.map((model) => ({
                   type: "model",
                   id: model.id,
-                  display_name: model.name,
+                  display_name: model.displayName,
                   created_at: "1970-01-01T00:00:00Z",
                 })),
                 has_more: false,
@@ -252,7 +218,7 @@ export function startMessagesServer(
                 404,
                 errorBody(
                   {
-                    type: "invalid_request_error",
+                    type: "not_found_error",
                     message: `${request.method} ${path} is not served. Use POST /v1/messages or GET /v1/models.`,
                   },
                   requestId,

@@ -41,10 +41,9 @@ class ScenariosFailed extends Data.TaggedError("ScenariosFailed")<{
   readonly [Runtime.errorExitCode] = 1;
 }
 
-/** What a scenario runs: the driver, real pi in print mode, or a script. */
+/** What a scenario runs: the driver or a script. */
 type ScenarioCommand =
   | { readonly _tag: "Driver"; readonly scenario: Option.Option<string> }
-  | { readonly _tag: "Pi"; readonly prompt: string }
   | { readonly _tag: "Script"; readonly path: string };
 
 interface Scenario {
@@ -122,7 +121,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
     [...episode("mode=spawn", "outcome=done", "spawnReason=noParked"), ...count(1)],
     [...span("ClaudeCli.spawn"), "--under", "episode", ...count(1)],
     [...span("ClaudeProcessPool.park", "idleMs=3600000"), ...count(1)],
-    [...span("ProviderRuntime.build", "toolBridge=inband"), ...count(1)],
+    [...span("ProviderRuntime.build"), ...count(1)],
     [...span("ClaudeProcess"), "--status", "ok", ...count(1)],
   ]),
   scenario("warm-turn", "a follow-up reuses the parked process and sends only the new turn", [
@@ -135,7 +134,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ]),
   scenario(
     "tool-handoff",
-    "a tool call is held open while pi runs the tool, then answered in-process",
+    "a tool call is held open while the client runs the tool, then answered in-process",
     [
       [...episode(), ...count(2), "--same", "pid"],
       [...episode("mode=spawn", "outcome=toolUse"), ...count(1)],
@@ -146,7 +145,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
       [...span("ClaudeCli.spawn"), ...count(1)],
       [
         "--order",
-        "episode[outcome=toolUse]:end,episode[mode=handoff],toolCall:end,episode[mode=handoff]:end",
+        "ClaudeProcessPool.park[idleMs=1800000]:end,episode[mode=handoff],toolCall:end,episode[mode=handoff]:end",
       ],
     ],
   ),
@@ -175,7 +174,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
     "tool-result-too-large",
     "a tool result the CLI would swap for a file retires the blocked process; an import delivers it whole",
     [
-      [...episode("mode=spawn", "spawnReason=toolResultSize", "import=structured"), ...count(1)],
+      [...episode("mode=spawn", "spawnReason=toolResultSize"), ...count(1)],
       [...episode("mode=handoff"), "--max-count", "0"],
       [...span("ClaudeProcess.retire", "cause=toolResultSize"), ...count(1)],
       [...span("ClaudeCli.spawn"), ...count(2)],
@@ -183,7 +182,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "tool-name-alias",
-    "a pi tool name the CLI would rewrite reaches the model as an alias and pi under its own name",
+    "a tool name the CLI would rewrite reaches the model as an alias and the client under its own name",
     [
       [...episode(), ...count(2), "--same", "pid"],
       [...episode("mode=handoff", "outcome=done"), ...count(1)],
@@ -192,7 +191,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "concurrent-session",
-    "a call that overlaps another of the same session gets its own process, retired when it ends",
+    "a call that overlaps another of the same conversation gets its own process, retired when it ends",
     [
       [...span("ClaudeProcessPool.take", "leased=false"), ...count(1)],
       [...span("ClaudeProcess.retire", "cause=concurrent"), ...count(1)],
@@ -205,7 +204,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
     "parked-cap",
     "parking past SCENARIO_MAX_PARKED retires the longest-parked process",
     [
-      // Each session's parking evicts the other's process.
+      // Each conversation's parking evicts the other's process.
       [...span("ClaudeProcess.retire", "cause=evicted"), ...count(2)],
       [...episode("spawnReason=noParked"), ...count(3)],
       [...span("ClaudeCli.spawn"), ...count(3)],
@@ -228,30 +227,24 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
     ],
   ),
   scenario(
-    "no-session-tool",
-    "without a pi session the turn is interrupted at the tool call and the next call reimports",
-    [
-      [...episode("outcome=toolUse", "mode=spawn"), ...count(1)],
-      [...span("ClaudeProcess.retire", "cause=interrupted"), ...count(1)],
-      [...episode("outcome=done", "spawnReason=noSession"), ...count(1)],
-      [...span("toolCall"), "--max-count", "0"],
-      [...span("ClaudeCli.spawn"), ...count(2)],
-    ],
-  ),
-  scenario(
     "changed-history",
-    "an edited history retires the process and imports pi's history afresh",
+    "an edited history retires the process and imports the conversation afresh",
     [
       [...episode("mode=spawn", "spawnReason=history"), ...count(1)],
       [...span("ClaudeProcess.retire", "cause=history"), ...count(1)],
-      [...episode(), ...count(2), "--distinct", "pid"],
+      [...episode("mode=turn"), ...count(1)],
+      ["--order", "episode[mode=turn],episode[spawnReason=history]"],
     ],
   ),
-  scenario("changed-prompt", "a changed system prompt retires the process", [
-    [...episode("mode=spawn", "spawnReason=signature.prompt"), ...count(1)],
-    [...span("ClaudeProcess.retire", "cause=signature"), ...count(1)],
-    [...episode(), ...count(2), "--distinct", "pid"],
-  ]),
+  scenario(
+    "changed-prompt",
+    "a changed system prompt is another conversation: a fresh process, the first one left parked",
+    [
+      [...episode("mode=spawn", "spawnReason=noParked"), ...count(2), "--distinct", "pid"],
+      [...span("ClaudeProcess.retire", "cause=signature"), "--max-count", "0"],
+      [...span("ClaudeProcess.retire", "cause=shutdown"), ...count(2)],
+    ],
+  ),
   scenario("changed-tools", "a changed tool surface is applied to the live process", [
     [
       ...span("ClaudeProcess.applyTools", "acknowledged=true", "from=2", "to=1", "midTurn=false"),
@@ -286,11 +279,6 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
     ],
     { env: { CLAUDE_STUB_IGNORE_TOOLS_CHANGED: "1" } },
   ),
-  scenario("foreign-provider", "a turn answered by another provider retires the process", [
-    [...episode("mode=spawn", "spawnReason=foreignProvider"), ...count(1)],
-    [...span("ClaudeProcess.retire", "cause=history"), ...count(1)],
-    [...episode(), ...count(2), "--distinct", "pid"],
-  ]),
   scenario("thinking-change", "a new thinking level is applied to the live process", [
     [
       ...span(
@@ -345,7 +333,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "already-aborted",
-    "a call whose signal is already aborted ends as aborted without a process",
+    "a client that went away before its request was served gets no process",
     [
       [...span("ClaudeCli.spawn"), "--max-count", "0"],
       [...span("ProviderRuntime.dispose"), ...count(1)],
@@ -377,11 +365,10 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "structured-import",
-    "a fresh process gets pi's history as messages, with valid tool call ids",
+    "a fresh process gets the conversation as messages, tool calls under their CLI names",
     [
-      [...episode("mode=spawn", "import=structured", "importFrames=5"), ...count(1)],
+      [...episode("mode=spawn", "importFrames=5"), ...count(1)],
       [...span("ClaudeProcess.importHistory", "frames=5", "acknowledged=true"), ...count(1)],
-      [...span("ClaudeProcess.retire", "cause=import"), "--max-count", "0"],
     ],
     {
       env: {
@@ -393,23 +380,22 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
     "structured-import-long",
     "a long history is imported one held message at a time, as a CLI that confirms queued messages together requires",
     [
-      [...episode("mode=spawn", "import=structured", "importFrames=81"), ...count(1)],
+      [...episode("mode=spawn", "importFrames=81"), ...count(1)],
       [
         ...span("ClaudeProcess.importHistory", "acknowledged=true"),
         ...count(1),
         "--max-ms",
         "5000",
       ],
-      [...span("ClaudeProcess.retire", "cause=import"), "--max-count", "0"],
     ],
     { env: { SCENARIO_KEEPALIVE_MS: "0" } },
   ),
   scenario(
     "signed-thinking-replay",
-    "a fresh process gets signed thinking back only while pi's message is unchanged",
+    "a fresh process gets the client's signed thinking back as it came",
     [
-      [...episode("mode=spawn", "import=structured"), ...count(3)],
-      [...span("ClaudeProcess.importHistory", "acknowledged=true"), ...count(3)],
+      [...episode("mode=spawn"), ...count(2)],
+      [...span("ClaudeProcess.importHistory", "acknowledged=true"), ...count(2)],
     ],
     {
       env: {
@@ -419,11 +405,11 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "structured-import-refused",
-    "a CLI that answers a held message is retired and the history imported as text into a fresh process",
+    "a CLI that answers a held message fails the request and is retired",
     [
       [...span("ClaudeProcess.importHistory", "acknowledged=false"), ...count(1)],
-      [...span("ClaudeProcess.retire", "cause=import"), ...count(1)],
-      [...episode("import=flat", "importRefused=true", "outcome=done"), ...count(1)],
+      [...span("ClaudeProcess.retire", "cause=failure"), ...count(1)],
+      [...episode("outcome=error"), "--status", "error", ...count(1)],
     ],
     {
       env: {
@@ -459,12 +445,12 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "usage-credits-allowed",
-    "PI_CLAUDE_CLI_ALLOW_USAGE_CREDITS=1 lets a call charged to usage credits end normally",
+    "FX_CLAUDE_CLI_ALLOW_USAGE_CREDITS=1 lets a call charged to usage credits end normally",
     [
       [...episode("outcome=done", "rateLimit.usageCredits=true"), ...count(1)],
       [...span("ClaudeProcessPool.park"), ...count(1)],
     ],
-    { env: { PI_CLAUDE_CLI_ALLOW_USAGE_CREDITS: "1" } },
+    { env: { FX_CLAUDE_CLI_ALLOW_USAGE_CREDITS: "1" } },
   ),
   scenario(
     "usage-credits-after-handoff",
@@ -478,11 +464,10 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "model-refusal",
-    "a refusal ends with the model's explanation as an error and retires the process",
+    "a refusal reaches the client as the stop reason and the process is parked",
     [
-      [...episode("outcome=error"), "--status", "error", ...count(1)],
-      [...span("ClaudeProcess.retire", "cause=failure"), ...count(1)],
-      [...span("ClaudeProcessPool.park"), "--max-count", "0"],
+      [...episode("outcome=done", "stopReason=refusal"), ...count(1)],
+      [...span("ClaudeProcessPool.park"), ...count(1)],
     ],
   ),
   scenario(
@@ -503,24 +488,10 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
       [...span("ClaudeProcess.retire", "cause=failure"), "--max-count", "0"],
     ],
   ),
-  scenario(
-    "response-fields",
-    "pi's message carries the response id, raw stop reason, usage breakdown and diagnostics",
+  scenario("response-fields", "the reply carries the API's message id, signed thinking and usage", [
     [
-      [
-        ...episode("outcome=done", "rateLimit.status=allowed", "rateLimit.usageCredits=false"),
-        ...count(1),
-      ],
-    ],
-  ),
-  scenario("session-retire", "pi's cleanup of a session retires the process parked for it", [
-    [...span("ClaudeProcessPool.retireSession", "hit=true"), ...count(1)],
-    // One by the cleanup, one by the runtime's disposal at the end.
-    [...span("ClaudeProcess.retire", "cause=shutdown"), ...count(2)],
-    [...episode("mode=spawn", "spawnReason=noParked"), ...count(2)],
-    [
-      "--order",
-      "ClaudeProcessPool.retireSession,ClaudeProcess.retire[cause=shutdown]:end,episode[spawnReason=noParked]",
+      ...episode("outcome=done", "rateLimit.status=allowed", "rateLimit.usageCredits=false"),
+      ...count(1),
     ],
   ]),
   scenario(
@@ -539,20 +510,6 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
     { env: { SCENARIO_KEEPALIVE_MS: "300" } },
   ),
   scenario(
-    "no-session",
-    "a call without a pi session is served and its process ended, not parked",
-    [
-      [...episode("mode=spawn", "spawnReason=noSession", "outcome=done"), ...count(1)],
-      [...span("ClaudeProcess.retire", "cause=unparked"), ...count(1)],
-      [...span("ClaudeProcessPool.park"), "--max-count", "0"],
-    ],
-  ),
-  scenario("lifecycle-retire", "a pi lifecycle event retires the parked process", [
-    [...span("ClaudeProcess.retire", "cause=shutdown", "ended=exited"), ...count(2)],
-    [...episode("mode=spawn", "spawnReason=noParked"), ...count(2)],
-    [...span("ClaudeProcessPool.retireAll", "count=1"), ...count(2)],
-  ]),
-  scenario(
     "session-shutdown",
     "disposing the runtime ends the parked process and removes the directory",
     [
@@ -563,7 +520,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
         "ClaudeProcess",
         ...count(1),
       ],
-      ["--order", "episode:end,ProviderRuntime.dispose,ClaudeProcess:end"],
+      ["--order", "ClaudeProcessPool.park:end,ProviderRuntime.dispose,ClaudeProcess:end"],
     ],
   ),
   scenario(
@@ -573,12 +530,12 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "cli-command",
-    "PI_CLAUDE_CLI_COMMAND picks the executable and PI_CLAUDE_CLI_CONFIG_DIR its configuration",
+    "FX_CLAUDE_CLI_COMMAND picks the executable and FX_CLAUDE_CLI_CONFIG_DIR its configuration",
     [[...episode("outcome=done"), ...count(1)]],
     {
       env: {
-        PI_CLAUDE_CLI_COMMAND: "claude-alt",
-        PI_CLAUDE_CLI_CONFIG_DIR: "/tmp/pi-claude-scenario-config",
+        FX_CLAUDE_CLI_COMMAND: "claude-alt",
+        FX_CLAUDE_CLI_CONFIG_DIR: "/tmp/fx-claude-scenario-config",
       },
     },
   ),
@@ -623,22 +580,22 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "wire-events",
-    "PI_CLAUDE_CLI_TRACE_WIRE=1 adds one event per wire message, without content",
+    "FX_CLAUDE_CLI_TRACE_WIRE=1 adds one event per wire message, without content",
     [
       [...episode(), "--event", "wire stream_event", "--event", "wire result", ...count(1)],
       ["--event", "wire raw", "--max-count", "0"],
     ],
     {
-      env: { PI_CLAUDE_CLI_TRACE_WIRE: "1" },
+      env: { FX_CLAUDE_CLI_TRACE_WIRE: "1" },
       command: { _tag: "Driver", scenario: Option.some("fresh-spawn") },
     },
   ),
   scenario(
     "wire-raw",
-    "PI_CLAUDE_CLI_TRACE_WIRE=raw records the raw lines on the process span",
+    "FX_CLAUDE_CLI_TRACE_WIRE=raw records the raw lines on the process span",
     [[...span("ClaudeProcess"), "--event", "wire raw", ...count(1)]],
     {
-      env: { PI_CLAUDE_CLI_TRACE_WIRE: "raw" },
+      env: { FX_CLAUDE_CLI_TRACE_WIRE: "raw" },
       command: { _tag: "Driver", scenario: Option.some("fresh-spawn") },
     },
   ),
@@ -671,20 +628,9 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario(
     "trace-default-location",
-    "with no PI_CLAUDE_CLI_TRACE the sink writes a private daily file and prunes old ones",
+    "with no FX_CLAUDE_CLI_TRACE the sink writes a private daily file and prunes old ones",
     [],
     { command: { _tag: "Script", path: "scripts/scenarios/trace-default.ts" } },
-  ),
-  scenario(
-    "print-mode-exit",
-    "real pi in print mode loads the provider lazily and exits with a process parked",
-    [
-      [...episode("mode=spawn", "outcome=done"), ...count(1)],
-      [...span("ClaudeProcessPool.park", "idleMs=3600000"), ...count(1)],
-      [...span("ProviderRuntime.dispose"), ...count(1)],
-      [...span("ClaudeProcess.retire", "cause=shutdown", "ended=exited"), ...count(1)],
-    ],
-    { command: { _tag: "Pi", prompt: "magic word" } },
   ),
   scenario(
     "live",
@@ -703,10 +649,9 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
     "live-structured-import",
     "LIVE: a history with an open tool call and signed thinking, imported as messages into fresh processes",
     [
-      [...episode("mode=spawn", "import=structured"), ...count(3)],
-      [...episode("mode=spawn", "import=structured", "outcome=done"), ...count(2)],
+      [...episode("mode=spawn"), ...count(3)],
+      [...episode("mode=spawn", "outcome=done"), ...count(2)],
       [...span("ClaudeProcess.importHistory", "acknowledged=true"), ...count(3)],
-      [...span("ClaudeProcess.retire", "cause=import"), "--max-count", "0"],
       [...span("ClaudeCli.spawn"), ...count(3)],
     ],
     { live: true },
@@ -779,19 +724,6 @@ const runScenario = Effect.fn("Scenarios.run")(function* (
         ];
       case "Script":
         return [process.execPath, path.join(setup.repoRoot, scenario.command.path)];
-      case "Pi":
-        // `-ne` so an installed copy of this package cannot win the
-        // provider name over the working tree.
-        return [
-          "pi",
-          "-ne",
-          "-e",
-          setup.repoRoot,
-          "-p",
-          "--model",
-          "pi-claude-cli/claude-haiku-4-5",
-          scenario.command.prompt,
-        ];
     }
   })();
 
@@ -804,8 +736,6 @@ const runScenario = Effect.fn("Scenarios.run")(function* (
           cwd,
           extendEnv: true,
           env,
-          // Print mode reads stdin: an inherited pipe that never closes
-          // would keep pi waiting for EOF.
           stdin: "ignore",
           detached: false,
           killSignal: "SIGKILL",
@@ -900,8 +830,8 @@ const scenariosCommand = Command.make(
 
     const repoRoot = path.resolve(import.meta.dirname, "..");
     const workRoot = input.keep
-      ? yield* fs.makeTempDirectory({ prefix: "pi-claude-scenarios-" })
-      : yield* fs.makeTempDirectoryScoped({ prefix: "pi-claude-scenarios-" });
+      ? yield* fs.makeTempDirectory({ prefix: "fx-claude-scenarios-" })
+      : yield* fs.makeTempDirectoryScoped({ prefix: "fx-claude-scenarios-" });
     // The stub must be found as `claude` on PATH.
     const stubDirectory = path.join(workRoot, "bin");
     yield* fs.makeDirectory(stubDirectory, { recursive: true });
@@ -910,7 +840,7 @@ const scenariosCommand = Command.make(
       path.join(stubDirectory, "claude"),
     );
     yield* fs.chmod(path.join(stubDirectory, "claude"), 0o755);
-    // The same stub under another name, for PI_CLAUDE_CLI_COMMAND.
+    // The same stub under another name, for FX_CLAUDE_CLI_COMMAND.
     yield* fs.copyFile(
       path.join(repoRoot, "tests", "e2e", "claude-stub.cjs"),
       path.join(stubDirectory, "claude-alt"),

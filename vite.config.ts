@@ -14,7 +14,7 @@ export default defineConfig({
     },
     overrides: [
       {
-        // Fixtures stand in for pi's and the CLI's loosely typed objects.
+        // Fixtures stand in for the CLI's loosely typed objects.
         files: ["tests/**"],
         rules: { "typescript/no-explicit-any": "off" },
       },
@@ -33,21 +33,15 @@ export default defineConfig({
       // services are gated by `vp run test:scenarios` instead.
       include: [
         "src/account-models.ts",
-        "src/cli-auth.ts",
+        "src/api-error.ts",
+        "src/canonical-json.ts",
         "src/cli-tool-result.ts",
-        "src/cli-update.ts",
-        "src/event-bridge.ts",
-        "src/http/messages-reply.ts",
-        "src/http/messages-request.ts",
-        "src/model-refresh.ts",
-        "src/overflow.ts",
-        "src/pi-context.ts",
-        "src/provider-env.ts",
+        "src/conversation.ts",
+        "src/messages.ts",
         "src/relay-rewrite.ts",
-        "src/signed-thinking.ts",
+        "src/reply.ts",
         "src/subscription-env.ts",
         "src/thinking-config.ts",
-        "src/tool-call-id.ts",
         "src/tool-mapping.ts",
         "src/usage-credits.ts",
       ],

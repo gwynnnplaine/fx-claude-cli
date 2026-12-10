@@ -135,7 +135,7 @@ const launchProbe = Effect.fn("Spike.launch")(function* (options: {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   const directory = yield* fs.makeTempDirectoryScoped({
-    prefix: "pi-claude-spike-",
+    prefix: "fx-claude-spike-",
   });
   const promptFile = path.join(directory, "prompt.txt");
   yield* fs.writeFileString(promptFile, SYSTEM_PROMPT);
@@ -394,7 +394,7 @@ const modes = {
       yield* probe.control("spike-status-3", { subtype: "mcp_status" });
     }),
 
-  /** A call held open while "pi runs the tool", then an interrupt mid-call. */
+  /** A call held open while "the client runs the tool", then an interrupt mid-call. */
   "round-trip": (probe) =>
     Effect.gen(function* () {
       yield* Effect.sleep("2 seconds");

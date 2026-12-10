@@ -3,7 +3,7 @@
  *
  * Imported from `@effect/platform-node-shared`'s narrow entrypoints, never
  * its barrel: the barrel also loads the socket, cluster and `ws` modules,
- * which costs every pi session about 80 ms and 25 MB for nothing.
+ * which costs every start about 80 ms and 25 MB for nothing.
  */
 
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";

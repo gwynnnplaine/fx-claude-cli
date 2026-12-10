@@ -33,7 +33,7 @@ const program = Effect.gen(function* () {
   );
   equal(response.status, 502);
   const body = yield* Effect.promise(() => response.text());
-  match(body, /The pi-claude-cli relay could not reach api\.anthropic\.com/);
+  match(body, /The fx-claude-cli relay could not reach api\.anthropic\.com/);
   equal(response.headers.get("content-type"), "application/json");
   equal(body.includes("private address or credential"), false);
   const record = yield* Queue.take(relay.records);

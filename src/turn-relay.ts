@@ -1,6 +1,6 @@
 /**
  * The turn relay: a loopback HTTP route between one CLI process and the
- * Anthropic API (`PI_CLAUDE_CLI_RELAY`).
+ * Anthropic API (`FX_CLAUDE_CLI_RELAY`).
  *
  * The CLI is launched with `ANTHROPIC_BASE_URL` pointing at
  * `http://127.0.0.1:<port>/relay/<random>`, and the relay forwards what it
@@ -11,7 +11,7 @@
  * In `shadow` mode the relay changes nothing on the wire. It records each
  * request as content-free facts (status, timings, usage, and a layout of
  * hashes showing where requests share a prefix) so the prompt cache can be
- * explained from a trace. `PI_CLAUDE_CLI_RELAY_DUMP=<dir>` also writes each
+ * explained from a trace. `FX_CLAUDE_CLI_RELAY_DUMP=<dir>` also writes each
  * request body to a 0600 file there: conversation content, for debugging
  * only.
  */
@@ -23,12 +23,7 @@ import * as https from "node:https";
 import type { AddressInfo, TcpNetConnectOpts } from "node:net";
 import { join } from "node:path";
 import { Effect, Queue, Schema, type Scope } from "effect";
-import {
-  canonicalSessionContext,
-  injectSystemMessages,
-  type RewriteOutcome,
-  type SystemInjection,
-} from "./relay-rewrite.ts";
+import { canonicalSessionContext, type RewriteOutcome } from "./relay-rewrite.ts";
 
 /** The only origin the relay forwards to. */
 const UPSTREAM = new URL("https://api.anthropic.com");
@@ -78,8 +73,6 @@ export interface RelayRequestRecord {
   readonly streamError?: string;
   /** What the rewrites did, when they are on. */
   readonly rewrite?: RewriteOutcome;
-  /** pi system messages added to the request. */
-  readonly systemMessages?: number;
 }
 
 /** Usage as the API reported it for one response. */
@@ -118,8 +111,6 @@ export interface TurnRelay {
   readonly baseUrl: string;
   /** Every finished request, in order. */
   readonly records: Queue.Dequeue<RelayRequestRecord>;
-  /** pi's later system messages, added to every request from now on (rewrite only). */
-  readonly setSystemMessages: (injections: ReadonlyArray<SystemInjection>) => void;
 }
 
 // ---- request layout ----------------------------------------------------------
@@ -332,7 +323,7 @@ const headerText = (value: string | ReadonlyArray<string> | undefined): string =
 export interface TurnRelayOptions {
   /** Names the dump directory, when dumping is on. */
   readonly label: string;
-  /** `PI_CLAUDE_CLI_RELAY_DUMP`: where request bodies are written. */
+  /** `FX_CLAUDE_CLI_RELAY_DUMP`: where request bodies are written. */
   readonly dumpRoot: string | undefined;
   /** Apply the request rewrites of `src/relay-rewrite.ts`. */
   readonly rewrite: boolean;
@@ -353,7 +344,6 @@ export const startTurnRelay = ({
     const sockets = new Set<{ destroy: () => void }>();
     const dump = dumpDirectory(dumpRoot, label);
     let sequence = 0;
-    let systemMessages: ReadonlyArray<SystemInjection> = [];
 
     const handle = async (request: http.IncomingMessage, response: http.ServerResponse) => {
       const startedAt = Date.now();
@@ -372,18 +362,13 @@ export const startTurnRelay = ({
       let layout: RequestLayout | undefined;
       let upstream: http.ClientRequest | undefined;
       let rewriteOutcome: RewriteOutcome | undefined;
-      let injected = 0;
       try {
         let body = await readBody(request);
         const received = body;
         if (rewrite && path === "/v1/messages") {
           const rewritten = canonicalSessionContext(body.toString("utf8"));
           rewriteOutcome = rewritten.outcome;
-          let text = rewritten.body;
-          const withSystem = injectSystemMessages(text, systemMessages);
-          injected = withSystem.injected;
-          text = withSystem.body;
-          if (rewritten.outcome === "moved" || injected > 0) body = Buffer.from(text, "utf8");
+          if (rewritten.outcome === "moved") body = Buffer.from(rewritten.body, "utf8");
         }
         requestBytes = body.length;
         if (path === "/v1/messages")
@@ -466,7 +451,6 @@ export const startTurnRelay = ({
           ...(requestId.length > 0 ? { requestId } : {}),
           ...(layout !== undefined ? { layout } : {}),
           ...(rewriteOutcome !== undefined ? { rewrite: rewriteOutcome } : {}),
-          ...(injected > 0 ? { systemMessages: injected } : {}),
           ...captured,
         });
       } catch (error) {
@@ -474,8 +458,8 @@ export const startTurnRelay = ({
         if (!response.headersSent) {
           const message =
             upstream !== undefined
-              ? `The pi-claude-cli relay could not reach api.anthropic.com (${failure}). Check your network connection and retry.`
-              : `The pi-claude-cli relay could not forward the request (${failure}).`;
+              ? `The fx-claude-cli relay could not reach api.anthropic.com (${failure}). Check your network connection and retry.`
+              : `The fx-claude-cli relay could not forward the request (${failure}).`;
           const body = JSON.stringify({ type: "error", error: { type: "api_error", message } });
           responseBytes = Buffer.byteLength(body);
           response.writeHead(502, { "content-type": "application/json" }).end(body);
@@ -516,8 +500,5 @@ export const startTurnRelay = ({
     return {
       baseUrl: `http://127.0.0.1:${port}${route}`,
       records,
-      setSystemMessages: (injections) => {
-        systemMessages = injections;
-      },
     };
   });

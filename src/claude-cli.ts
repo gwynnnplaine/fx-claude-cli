@@ -1,9 +1,9 @@
 /**
- * Launching the Claude Code CLI so that pi owns the prompt and the tools.
+ * Launching the Claude Code CLI so that the client owns the prompt and the tools.
  *
- * Every launch replaces Claude Code's system prompt with pi's, disables the
+ * Every launch replaces Claude Code's system prompt with the client's, disables the
  * native tools, session persistence and every user/project setting source,
- * and advertises pi's tools through the in-band MCP server. Subscription
+ * and advertises the client's tools through the in-band MCP server. Subscription
  * OAuth is kept: `--bare` is never used, and the variables that would move
  * the CLI off the subscription login are removed from its environment.
  */
@@ -42,10 +42,10 @@ const CLI_PROBE_TIMEOUT = Duration.seconds(5);
 
 /** What one CLI process is launched with. */
 export interface ClaudeCliLaunch {
-  /** Provider-minted id for this process; never pi's session id. */
+  /** Provider-minted id for this process; never the client's conversation key. */
   readonly cliSessionId: string;
   readonly modelId: string;
-  /** File holding pi's system prompt, which replaces Claude Code's. */
+  /** File holding the client's system prompt, which replaces Claude Code's. */
   readonly systemPromptFile: string;
   readonly cwd: string;
   /** The thinking the process starts with; later turns may change it. */
@@ -79,7 +79,7 @@ export interface IClaudeCli {
 
 /** Provides the Claude Code CLI launcher. */
 export class ClaudeCli extends Context.Service<ClaudeCli, IClaudeCli>()(
-  "pi-claude-cli/ClaudeCli",
+  "fx-claude-cli/ClaudeCli",
 ) {}
 
 const notInstalled = new CliRequirementError({
@@ -91,7 +91,7 @@ const notInstalled = new CliRequirementError({
 const AuthStatus = Schema.fromJsonString(Schema.Struct({ loggedIn: Schema.Boolean }));
 const decodeAuthStatus = Schema.decodeOption(AuthStatus);
 
-/** The launch flags. pi's prompt and session id are the only variable values. */
+/** The launch flags. The client's prompt and the session id are the only variable values. */
 const launchArguments = (launch: ClaudeCliLaunch): ReadonlyArray<string> => [
   "-p",
   "--input-format",
@@ -105,11 +105,11 @@ const launchArguments = (launch: ClaudeCliLaunch): ReadonlyArray<string> => [
   "--permission-prompt-tool",
   "stdio",
   // Not auto mode: it puts Claude Code's own working instructions ("## Auto
-  // Mode Active") into pi's conversation. Permission requests still come to
+  // Mode Active") into the client's conversation. Permission requests still come to
   // the provider over stdio.
   "--permission-mode",
   "default",
-  // Only the in-band server carrying pi's tools; the user's personal and
+  // Only the in-band server carrying the client's tools; the user's personal and
   // project MCP servers stay out.
   "--strict-mcp-config",
   // No user/project/local settings: hooks, CLAUDE.md memory, permission
@@ -118,12 +118,12 @@ const launchArguments = (launch: ClaudeCliLaunch): ReadonlyArray<string> => [
   "",
   "--disable-slash-commands",
   "--no-chrome",
-  // No native tools: every tool is pi's.
+  // No native tools: every tool is the client's.
   "--tools",
   "",
   "--session-id",
   launch.cliSessionId,
-  // The process is a disposable cache of pi's history and is never resumed.
+  // The process is a disposable cache of the client's history and is never resumed.
   "--no-session-persistence",
   // The `-file` suffix is required: the unsuffixed flag takes a literal
   // string, so handing it a path would make the path the prompt.
@@ -134,7 +134,7 @@ const launchArguments = (launch: ClaudeCliLaunch): ReadonlyArray<string> => [
   INBAND_MCP_CONFIG_JSON,
 ];
 
-/** No limit, in effect, on what the CLI hands the model of a pi tool result. */
+/** No limit, in effect, on what the CLI hands the model of a client tool result. */
 const MAX_MCP_OUTPUT_TOKENS = "999999999";
 
 /**
@@ -148,35 +148,35 @@ export const launchEnvironment = (
   CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
   ENABLE_CLAUDEAI_MCP_SERVERS: "false",
-  // pi owns compaction: no automatic compaction, and no `/compact` either.
+  // The client owns compaction: no automatic compaction, and no `/compact` either.
   DISABLE_AUTO_COMPACT: "1",
   DISABLE_COMPACT: "1",
-  // pi owns retries: a failed API request is reported to pi at once, which
+  // The client owns retries: a failed API request is reported to it at once, which
   // retries with its own backoff. The CLI's default is 10 attempts of its
-  // own, during which pi sees a silent stream.
+  // own, during which the client sees a silent stream.
   CLAUDE_CODE_MAX_RETRIES: "0",
   // No auto-update, telemetry, error reporting, release notes or
-  // availability checks from a process pi is driving. This also turns off
+  // availability checks from a process the client is driving. This also turns off
   // feature-flag fetching, so the CLI runs on its built-in flag defaults.
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   ENABLE_TOOL_SEARCH: "false",
   // No `<total_tokens>N tokens left</total_tokens>` countdown in the
-  // conversation: pi owns the context, and the CLI's own budget is not pi's.
+  // conversation: the client owns the context, and the CLI's own budget is not the client's.
   // `off` is the value the CLI reads (checked in claude 2.1.299).
   CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
   // No "The user hasn't heard from you in a while" nudge after a quiet
   // stretch of tool calls. For models that take mid-conversation system
   // messages the CLI adds it to its own history as a `role: "system"`
-  // message that pi never sees, so a fresh process importing pi's history
+  // message that the client never sees, so a fresh process importing its history
   // lacks it, its request differs from the first one on, and the prompt
   // cache is missed from there (checked in claude 2.1.332; `0` turns its
   // tri-state switch off).
   CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
-  // pi bounds its own tool output; the CLI must hand it to the model whole.
+  // The client bounds its own tool output; the CLI must hand it to the model whole.
   // Past its limit (25,000 tokens by default, images 1,600 each) the CLI
   // replaces a result with "exceeds maximum allowed tokens. Output has been
   // saved to ~/.claude/projects/...", a file the model has no tool to read,
-  // writes pi's output to disk, makes an extra count_tokens request, and
+  // writes the client's output to disk, makes an extra count_tokens request, and
   // sends a request a history import cannot reproduce, so the prompt cache
   // is missed from that result on. The largest value it accepts is nine
   // digits (checked in claude 2.1.332).
@@ -188,12 +188,12 @@ export const launchEnvironment = (
   // and overrides the retry count above.
   CLAUDE_CODE_RETRY_WATCHDOG: undefined,
   // JSON merged into every API request body: a host's setting for its own
-  // Claude Code would change the requests pi's turns make.
+  // Claude Code would change the requests the client's turns make.
   CLAUDE_CODE_EXTRA_BODY: undefined,
-  // Belt and braces over NONESSENTIAL_TRAFFIC, as pi-claude-code sets them.
+  // Belt and braces over NONESSENTIAL_TRAFFIC.
   DISABLE_TELEMETRY: "1",
   DISABLE_ERROR_REPORTING: "1",
-  // The installation PI_CLAUDE_CLI_CONFIG_DIR selects, if any.
+  // The installation FX_CLAUDE_CLI_CONFIG_DIR selects, if any.
   ...claudeConfigEnvironment(),
 });
 
@@ -232,7 +232,7 @@ export const makeClaudeCli = Effect.gen(function* () {
     if (Option.isNone(version) || !isSupportedCliVersion(version.value))
       return yield* new CliRequirementError({
         reason: "VersionTooOld",
-        message: `pi-claude-cli requires Claude Code ${MIN_SUPPORTED_CLI_VERSION}+ (found ${Option.getOrElse(version, () => "an unrecognized version")}). Update Claude Code.`,
+        message: `fx-claude-cli requires Claude Code ${MIN_SUPPORTED_CLI_VERSION}+ (found ${Option.getOrElse(version, () => "an unrecognized version")}). Update Claude Code.`,
       });
     yield* Ref.set(knownVersion, version);
     return version.value;
@@ -265,7 +265,7 @@ export const makeClaudeCli = Effect.gen(function* () {
         return yield* new CliRequirementError({
           reason: "RestrictedMode",
           message:
-            "Unset CLAUDE_CODE_SIMPLE/CLAUDE_CODE_SAFE_MODE: pi-claude-cli requires subscription authentication and the in-band MCP tool server.",
+            "Unset CLAUDE_CODE_SIMPLE/CLAUDE_CODE_SAFE_MODE: fx-claude-cli requires subscription authentication and the in-band MCP tool server.",
         });
       if (!(yield* Ref.getAndSet(authChecked, true)))
         yield* Effect.forkIn(checkAuth(), serviceScope);
@@ -285,7 +285,7 @@ export const makeClaudeCli = Effect.gen(function* () {
               }),
             },
             stdin: launch.stdin,
-            // Same process group as pi, so Ctrl-C in `pi -p` reaches the CLI.
+            // Same process group as the server, so Ctrl-C reaches the CLI.
             // A CLI in a group of its own survives that Ctrl-C with its model
             // request still running (seen on claude 2.1.292): closing stdin
             // does not stop a turn in progress. The CLI starts no processes

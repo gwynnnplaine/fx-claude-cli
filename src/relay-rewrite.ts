@@ -1,12 +1,12 @@
 /**
- * The turn relay's request rewrites (`PI_CLAUDE_CLI_RELAY=rewrite`).
+ * The turn relay's request rewrites (`FX_CLAUDE_CLI_RELAY=rewrite`).
  *
  * One rewrite so far: the CLI's session context. Claude Code attaches two
  * reminders, the session context ("As you answer the user's questions…",
  * with the account's email) and the date, to the first user message it
- * sends the model. In a process whose first turn is pi's first message that
+ * sends the model. In a process whose first turn is the client's first message that
  * is message 0, and it stays there for the life of the process. In a process
- * that took pi's history as an import, it is the last message instead, so
+ * that took the conversation as an import, it is the last message instead, so
  * every fresh process puts them somewhere else, the request differs from
  * the one before from that message on, and the prompt cache is missed.
  *
@@ -158,7 +158,7 @@ const soleText = (message: Json | undefined): string | undefined => {
  *                ... user [tool_result "X\n\n" + context]  system "Today's date is D."
  *
  * The last form is Claude Code 2.1.312's for tool results followed by a user
- * message (pi's steering messages, or a prompt after an abort), which the
+ * message (the client's steering messages, or a prompt after an abort), which the
  * API merges into one: the context is appended after the user's text. The
  * string form is 2.1.332's for a tool result whose content is a string, as
  * an error's is.
@@ -252,7 +252,7 @@ const systemLayoutSessionContext = (
       : undefined;
   const breakpoint = dateBreakpoint ?? contextBreakpoint;
 
-  // The context back on message 0, joined to pi's text by a newline as a
+  // The context back on message 0, joined to the client's text by a newline as a
   // first turn has it; the date back in the environment.
   const contextText = textOf(contextBlock) ?? "";
   head.unshift({
@@ -328,7 +328,7 @@ export const canonicalSessionContext = (
   const beforeRestored = beforeText === undefined ? undefined : withoutOneNewline(beforeText);
   if (appended && (!isObject(before) || beforeRestored === undefined)) return unrecognized;
 
-  // Message 0: the reminders, then pi's content. The last reminder carries
+  // Message 0: the reminders, then the client's content. The last reminder carries
   // the newline that joins them to it.
   const prompt = head.findIndex((block) => !isReminder(block));
   if (prompt < 1) return unrecognized;
@@ -392,65 +392,4 @@ const stringSessionContext = (
     { type: "text", text: `${found.date}\n` },
   );
   return { body: JSON.stringify(request), outcome: "moved" };
-};
-
-/** A system message to add to the request; see `SystemUpdate` in `pi-context`. */
-export interface SystemInjection {
-  /** Before the assistant message with this ordinal, or at the end. */
-  readonly beforeAssistant: number | null;
-  readonly text: string;
-}
-
-/**
- * Add pi's later system messages to a request where they occurred in pi's
- * conversation: each before the assistant message that followed it, as pi's
- * own Anthropic provider places them. One whose assistant message the
- * request does not have (a flat import has none) goes at the end.
- *
- * The CLI's own history never holds them; they are added to every request,
- * so the model sees pi's conversation however the process got its history.
- *
- * @returns The body to send and how many messages were added.
- */
-export const injectSystemMessages = (
-  body: string,
-  injections: ReadonlyArray<SystemInjection>,
-): { readonly body: string; readonly injected: number } => {
-  if (injections.length === 0) return { body, injected: 0 };
-  let request: Json;
-  try {
-    request = JSON.parse(body) as Json;
-  } catch {
-    return { body, injected: 0 };
-  }
-  if (!isObject(request) || !Array.isArray(request["messages"])) return { body, injected: 0 };
-  const system = (text: string): Block => ({
-    role: "system",
-    content: [{ type: "text", text }],
-  });
-  const before = new Map<number, string[]>();
-  const atEnd: string[] = [];
-  for (const injection of injections) {
-    if (injection.beforeAssistant === null) atEnd.push(injection.text);
-    else
-      before.set(injection.beforeAssistant, [
-        ...(before.get(injection.beforeAssistant) ?? []),
-        injection.text,
-      ]);
-  }
-  const messages: Json[] = [];
-  let assistants = 0;
-  for (const message of request["messages"]) {
-    if (isObject(message) && message["role"] === "assistant") {
-      for (const text of before.get(assistants) ?? []) messages.push(system(text));
-      before.delete(assistants);
-      assistants += 1;
-    }
-    messages.push(message);
-  }
-  for (const texts of [...before.entries()].sort(([a], [b]) => a - b).map(([, texts]) => texts))
-    for (const text of texts) messages.push(system(text));
-  for (const text of atEnd) messages.push(system(text));
-  request["messages"] = messages;
-  return { body: JSON.stringify(request), injected: injections.length };
 };

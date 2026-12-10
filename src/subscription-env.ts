@@ -1,10 +1,7 @@
 /**
  * The environment variables that would move the Claude CLI off the
- * subscription login. Pure and free of Effect imports: the auth check that
- * `index.ts` runs at pi start uses it as well as every launch.
+ * subscription login. Pure and free of Effect imports.
  */
-
-import { providerEnv } from "./provider-env.ts";
 
 /**
  * Environment variables that redirect the CLI away from its subscription
@@ -37,25 +34,25 @@ export function withoutSubscriptionOverrides(
 }
 
 /**
- * The Claude Code executable: `PI_CLAUDE_CLI_COMMAND` (a path or a name on
+ * The Claude Code executable: `FX_CLAUDE_CLI_COMMAND` (a path or a name on
  * `PATH`), or `claude`. Every launch, probe and auth check uses it.
  */
 export function claudeCommand(
-  env: Readonly<Record<string, string | undefined>> = providerEnv(),
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
-  const command = env.PI_CLAUDE_CLI_COMMAND?.trim();
+  const command = env.FX_CLAUDE_CLI_COMMAND?.trim();
   return command !== undefined && command.length > 0 ? command : "claude";
 }
 
 /**
  * The CLI's configuration directory for every launch, probe and auth check:
- * `PI_CLAUDE_CLI_CONFIG_DIR` as `CLAUDE_CONFIG_DIR`, or nothing, which leaves
+ * `FX_CLAUDE_CLI_CONFIG_DIR` as `CLAUDE_CONFIG_DIR`, or nothing, which leaves
  * an inherited `CLAUDE_CONFIG_DIR` (or the CLI's default) in place.
  */
 export function claudeConfigEnvironment(
-  env: Readonly<Record<string, string | undefined>> = providerEnv(),
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): Record<string, string> {
-  const directory = env.PI_CLAUDE_CLI_CONFIG_DIR?.trim();
+  const directory = env.FX_CLAUDE_CLI_CONFIG_DIR?.trim();
   return directory !== undefined && directory.length > 0 ? { CLAUDE_CONFIG_DIR: directory } : {};
 }
 
@@ -64,7 +61,7 @@ export function claudeConfigEnvironment(
  * default one: different installations keep their login state apart.
  */
 export function claudeInstallationKey(
-  env: Readonly<Record<string, string | undefined>> = providerEnv(),
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | undefined {
   const command = claudeCommand(env);
   const directory = claudeConfigEnvironment(env).CLAUDE_CONFIG_DIR;

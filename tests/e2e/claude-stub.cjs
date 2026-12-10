@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Deterministic Claude Code CLI stub for pi-claude-cli scenarios and e2e.
+ * Deterministic Claude Code CLI stub for fx-claude-cli scenarios and e2e.
  * Speaks enough of the stream-json protocol to drive every provider path
  * without credentials or a model call:
  *
@@ -13,8 +13,8 @@
  *
  * The last user text picks the behaviour by keyword:
  *   (default)       streams "PORT-OK" and ends the turn
- *   tool:<name>     streams a tool_use for pi's tool <name>, asks permission,
- *                   calls it through MCP, and after pi's answer streams
+ *   tool:<name>     streams a tool_use for the client's tool <name>, asks permission,
+ *                   calls it through MCP, and after the client's answer streams
  *                   "TOOL-DONE <result text>" and ends the turn
  *   tools:<a>,<b>   the same with several tool_use blocks in one message and
  *                   every call open at once; results are joined with "|"
@@ -328,7 +328,7 @@ const endInterruptedTurn = () => {
   emit({ type: "result", subtype: "error_during_execution", is_error: true });
 };
 
-/** One assistant message asking for each named pi tool, then their calls. */
+/** One assistant message asking for each named client tool, then their calls. */
 const toolTurn = async (piToolNames) => {
   const input = {
     path: turnFlags.unicodeEscapes ? String.raw`\u0041\u0000\uD800\uD83D\uDE00.txt` : "stub.txt",
@@ -443,7 +443,7 @@ const startTurn = (text) => {
     return;
   }
   if (text.includes("chatter")) {
-    // Alive, but with nothing for pi's stream: only control traffic.
+    // Alive, but with nothing for the client's stream: only control traffic.
     let pings = 0;
     const ping = () => {
       void mcp("ping");

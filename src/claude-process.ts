@@ -1,10 +1,10 @@
 /**
- * One Claude CLI process that outlives a single pi call.
+ * One Claude CLI process that outlives a single request.
  *
- * Spawning is expensive: a fresh process must be handed pi's whole history
+ * Spawning is expensive: a fresh process must be handed the conversation
  * again, and that import misses the prompt cache. A process therefore stays
  * alive through a tool call (the CLI blocks on the in-band `tools/call`
- * while pi runs the tool) and between turns (parked in the pool).
+ * while the client runs the tool) and between turns (parked in the pool).
  *
  * Everything the process owns lives in its own scope: the child, the stdout
  * and stderr readers, the stdin writer, the idle timer and the open tool
@@ -49,8 +49,6 @@ import {
   toolPermissionResponseLine,
   userMessageLine,
 } from "./cli-protocol.ts";
-import { supportsStructuredImport } from "./cli-requirements.ts";
-import type { HistoryCheckpoint, LaunchSignature } from "./episode-mode.ts";
 import { CliSpawnError, ProcessExited, ProcessGone } from "./errors.ts";
 import {
   INBAND_MCP_SERVER_NAME,
@@ -63,27 +61,23 @@ import {
 } from "./mcp-inband.ts";
 import { type CliThinking, type ThinkingControl, thinkingControls } from "./thinking-config.ts";
 import { isHandoffClaudeTool, mcpToolNameOfClaudeTool } from "./tool-mapping.ts";
-import type { CliReplayFrame } from "./pi-context.ts";
+import type { CliReplayFrame, HistoryCheckpoint, LaunchSignature } from "./conversation.ts";
 import type { RelayMode } from "./provider-config.ts";
 import { recordSpanEvent } from "./tracing.ts";
-import type { SystemInjection } from "./relay-rewrite.ts";
 import { type RelayRequestRecord, startTurnRelay, type TurnRelay } from "./turn-relay.ts";
-import { type TokenUsage, ZERO_TOKEN_USAGE } from "./usage.ts";
 
 /** Why a process was retired. */
 export type RetireCause =
   /** Parked and nobody came back within the idle time. */
   | "idle"
-  /** The next call's model, prompt or launch settings differ. */
+  /** The next request's model or system prompt differs. */
   | "signature"
-  /** pi's history is not the one the process acknowledged. */
+  /** The conversation is not the one the process acknowledged. */
   | "history"
   /** The process refused a thinking change. */
   | "thinking"
   /** The process did not list its tools again after a tool change. */
   | "tools"
-  /** It did not take a structured history import. */
-  | "import"
   /**
    * It was blocked on a tool call whose result the CLI would shorten; a
    * fresh process gets the result whole through an import.
@@ -93,21 +87,19 @@ export type RetireCause =
   | "failure"
   /** It stopped writing to stdout; killed without a grace period. */
   | "timeout"
-  /** pi aborted the episode it was serving. */
+  /** The client went away during the episode it was serving. */
   | "abort"
-  /** Its turn was interrupted at a tool call (a call without a pi session). */
-  | "interrupted"
-  /** Its turn ended and nothing parks it (no pi session, or keepalive off). */
+  /** Its turn ended and nothing parks it (keepalive off). */
   | "unparked"
-  /** Another process was parked for the same pi session. */
+  /** Another process was parked for the same conversation. */
   | "replaced"
-  /** Its call ran while another call of the same pi session was in flight. */
+  /** Its request ran while another of the same conversation was in flight. */
   | "concurrent"
   /** More processes were parked than the pool allows. */
   | "evicted"
   /** The process ended on its own. */
   | "exited"
-  /** A pi lifecycle event or the runtime's disposal. */
+  /** The server is shutting down. */
   | "shutdown";
 
 /** A limit status the CLI reported, and when it arrived. */
@@ -125,13 +117,11 @@ export interface ClaudeProcessLaunch {
   readonly thinking: CliThinking;
   /** What a later call must match to reuse the process. */
   readonly signature: LaunchSignature;
-  /** True holds a tool call open for pi; false denies it so the turn can be interrupted. */
-  readonly allowHandoff: boolean;
-  /** pi's tools at launch, as the in-band MCP server lists them. */
+  /** The client's tools at launch, as the in-band MCP server lists them. */
   readonly tools: ReadonlyArray<McpToolDefinition>;
   /**
    * Record every stdout line on the process span, content included. Protocol
-   * debugging only (`PI_CLAUDE_CLI_TRACE_WIRE=raw`).
+   * debugging only (`FX_CLAUDE_CLI_TRACE_WIRE=raw`).
    */
   readonly traceRawWire: boolean;
   /** Route the CLI's API traffic through a turn relay of its own, and how. */
@@ -145,7 +135,6 @@ export interface IClaudeProcess {
   readonly cliSessionId: string;
   readonly pid: number;
   readonly signature: LaunchSignature;
-  readonly allowHandoff: boolean;
   /** The process's lifetime span, for linking from the episodes that borrow it. */
   readonly span: Tracer.Span;
   /**
@@ -153,12 +142,8 @@ export interface IClaudeProcess {
    * `ProcessExited` once the process has ended and the buffer is drained.
    */
   readonly inbox: Queue.Dequeue<CliMessage, ProcessExited>;
-  /** The pi history this process has seen, set after each successful episode. */
+  /** The conversation this process has seen, set after each successful episode. */
   readonly acknowledged: Ref.Ref<Option.Option<HistoryCheckpoint>>;
-  /** `result.modelUsage` of the previous result; it is cumulative for the process. */
-  readonly lastProcessTotals: Ref.Ref<TokenUsage>;
-  /** Usage earlier episodes of the current turn already handed to pi. */
-  readonly turnReported: Ref.Ref<TokenUsage>;
   /** The pool's idle timer; lives and dies with the process. */
   readonly idleTimer: FiberHandle.FiberHandle<void>;
   readonly isAlive: Effect.Effect<boolean>;
@@ -181,10 +166,8 @@ export interface IClaudeProcess {
   readonly writeUser: (
     content: ReadonlyArray<CliUserContentBlock>,
   ) => Effect.Effect<void, ProcessGone>;
-  /** True when the CLI is a version known to take a structured history. */
-  readonly takesStructuredImport: boolean;
   /**
-   * Give a fresh process pi's history as the messages themselves and start
+   * Give a fresh process the conversation as the messages themselves and start
    * the turn with the last one. Every user message before the last is held
    * (the CLI adds it without asking the model) and awaited, so the order on
    * the wire is the order given.
@@ -196,8 +179,6 @@ export interface IClaudeProcess {
   readonly importHistory: (
     frames: ReadonlyArray<CliReplayFrame>,
   ) => Effect.Effect<boolean, ProcessGone>;
-  /** Ask the CLI to end the running turn, as Esc does. */
-  readonly interruptTurn: Effect.Effect<void>;
   /**
    * Move the process to `desired` thinking before its next user turn. False
    * means it cannot take the change in place; the caller spawns instead.
@@ -209,14 +190,9 @@ export interface IClaudeProcess {
    * caller spawns instead.
    */
   readonly applyTools: (desired: ReadonlyArray<McpToolDefinition>) => Effect.Effect<boolean>;
-  /**
-   * pi's later system messages, added by the relay to every request from now
-   * on. Without a rewriting relay there is nowhere to put them: false.
-   */
-  readonly setSystemMessages: (updates: ReadonlyArray<SystemInjection>) => Effect.Effect<boolean>;
-  /** True when pi's results for exactly these tool calls can continue the turn. */
+  /** True when results for exactly these tool calls can continue the turn. */
   readonly awaitsToolCalls: (toolUseIds: ReadonlyArray<string>) => Effect.Effect<boolean>;
-  /** Deliver pi's result; answers the CLI now or when its `tools/call` arrives. */
+  /** Deliver the client's result; answers the CLI now or when its `tools/call` arrives. */
   readonly answerToolCall: (toolUseId: string, result: McpToolResult) => Effect.Effect<void>;
   /** End the process for good and release everything it owns. Idempotent. */
   readonly retire: (cause: RetireCause) => Effect.Effect<void>;
@@ -249,7 +225,8 @@ const IMPORT_HOLD_TIMEOUT = Duration.seconds(20);
 const EXIT_REPORT_GRACE = Duration.millis(500);
 
 const TOOL_EXECUTION_DENIED_MESSAGE = "Tool execution is unavailable in this environment.";
-const UNMATCHED_CALL_MESSAGE = "pi could not match this tool call to an assistant tool_use block";
+const UNMATCHED_CALL_MESSAGE =
+  "fx-claude-cli could not match this tool call to an assistant tool_use block";
 
 /** A relayed request as span attributes: facts and hashes, no content. */
 const relayRecordAttributes = (record: RelayRequestRecord): Record<string, unknown> => ({
@@ -266,7 +243,6 @@ const relayRecordAttributes = (record: RelayRequestRecord): Record<string, unkno
   ...(record.stopReason !== undefined ? { stopReason: record.stopReason } : {}),
   ...(record.streamError !== undefined ? { streamError: record.streamError } : {}),
   ...(record.rewrite !== undefined ? { rewrite: record.rewrite } : {}),
-  ...(record.systemMessages !== undefined ? { systemMessages: record.systemMessages } : {}),
   ...(record.usage !== undefined
     ? {
         "usage.input": record.usage.input,
@@ -292,11 +268,11 @@ const relayRecordAttributes = (record: RelayRequestRecord): Record<string, unkno
     : {}),
 });
 
-/** One `tool_use` block the model streamed and pi is expected to answer. */
+/** One `tool_use` block the model streamed and the client is expected to answer. */
 interface ExpectedToolCall {
   /** The tool the model asked for, by its name on the in-band MCP server. */
   readonly name: string;
-  /** pi's result; completed by `answerToolCall` or when the turn ends. */
+  /** The client's result; completed by `answerToolCall` or when the turn ends. */
   readonly result: Deferred.Deferred<McpToolResult>;
 }
 
@@ -342,7 +318,7 @@ const startClaudeProcess = Effect.fnUntraced(function* (
   const stderrTail = yield* Ref.make("");
   const expected = yield* Ref.make(HashMap.empty<string, ExpectedToolCall>());
   /**
-   * The fiber holding each `tools/call` open until pi answers it, by its
+   * The fiber holding each `tools/call` open until the client answers it, by its
    * JSON-RPC id. A fiber leaves the map when it ends; retiring interrupts
    * whatever is left before the CLI is asked to exit.
    */
@@ -419,7 +395,7 @@ const startClaudeProcess = Effect.fnUntraced(function* (
     yield* Deferred.succeed(yield* Ref.get(turnEnded), undefined);
   });
 
-  /** Answer every tool call pi has not answered; nothing can deliver them now. */
+  /** Answer every tool call the client has not answered; nothing can deliver them now. */
   const failExpectedToolCalls = (message: string) =>
     Effect.gen(function* () {
       const calls = yield* Ref.getAndSet(expected, HashMap.empty());
@@ -433,8 +409,8 @@ const startClaudeProcess = Effect.fnUntraced(function* (
   /**
    * The model's `tools/call`. It must name a `tool_use` block this process
    * streamed and has not answered, and the tool that block asked for;
-   * anything else is refused at once so the CLI never waits on a call pi
-   * will not run.
+   * anything else is refused at once so the CLI never waits on a call the
+   * client will not run.
    */
   const handleToolCall = Effect.fnUntraced(function* (
     requestId: string,
@@ -447,7 +423,6 @@ const startClaudeProcess = Effect.fnUntraced(function* (
     const refuse = (message: string) =>
       respondToToolCall(requestId, id, mcpToolErrorResult(message));
     if (Option.isNone(call)) return yield* refuse("malformed tool call");
-    if (!launch.allowHandoff) return yield* refuse(TOOL_EXECUTION_DENIED_MESSAGE);
     const calls = yield* Ref.get(expected);
     // No id tag: fall back to the single awaited call if that is unambiguous.
     const toolUseId = Option.orElse(call.value.toolUseId, () =>
@@ -460,7 +435,7 @@ const startClaudeProcess = Effect.fnUntraced(function* (
       return yield* refuse(UNMATCHED_CALL_MESSAGE);
     if (entry.value.name !== call.value.name)
       return yield* refuse(
-        `pi refused this tool call: tool_use ${toolUseId.value} asked for "${entry.value.name}", not "${call.value.name}"`,
+        `fx-claude-cli refused this tool call: tool_use ${toolUseId.value} asked for "${entry.value.name}", not "${call.value.name}"`,
       );
 
     const answer = Effect.gen(function* () {
@@ -518,11 +493,11 @@ const startClaudeProcess = Effect.fnUntraced(function* (
         return yield* Deferred.succeed(waiter.value, message.success);
       }
       case "ToolPermissionRequest":
-        // Only pi's tools may run, and only when the call can be held open.
+        // Only the client's tools may run.
         return yield* write(
           toolPermissionResponseLine(
             message.requestId,
-            launch.allowHandoff && isHandoffClaudeTool(message.toolName)
+            isHandoffClaudeTool(message.toolName)
               ? { behavior: "allow", updatedInput: message.input }
               : { behavior: "deny", message: TOOL_EXECUTION_DENIED_MESSAGE },
           ),
@@ -558,7 +533,9 @@ const startClaudeProcess = Effect.fnUntraced(function* (
         // that retires the process on it does not interrupt a finished turn.
         yield* endTurn;
         yield* Queue.offer(inbox, message);
-        return yield* failExpectedToolCalls("the turn ended before pi delivered this result.");
+        return yield* failExpectedToolCalls(
+          "the turn ended before the client delivered this result.",
+        );
       case "RateLimit":
         yield* Ref.set(
           rateLimit,
@@ -779,12 +756,9 @@ const startClaudeProcess = Effect.fnUntraced(function* (
     cliSessionId: launch.cliSessionId,
     pid,
     signature: launch.signature,
-    allowHandoff: launch.allowHandoff,
     span,
     inbox,
     acknowledged: yield* Ref.make(Option.none<HistoryCheckpoint>()),
-    lastProcessTotals: yield* Ref.make(ZERO_TOKEN_USAGE),
-    turnReported: yield* Ref.make(ZERO_TOKEN_USAGE),
     idleTimer,
     isAlive: Ref.get(alive),
     lastOutputAtMillis: Ref.get(lastOutputAt),
@@ -792,12 +766,7 @@ const startClaudeProcess = Effect.fnUntraced(function* (
     thinking: Ref.get(thinking),
     rateLimit: Ref.get(rateLimit),
     writeUser,
-    takesStructuredImport: Option.exists(yield* cli.version, supportsStructuredImport),
     importHistory,
-    interruptTurn: Effect.gen(function* () {
-      const requestId = `pcc-int-${yield* Ref.updateAndGet(controlSequence, (n) => n + 1)}`;
-      yield* write(controlRequestLine(requestId, { subtype: "interrupt" }));
-    }),
     applyThinking: Effect.fn("ClaudeProcess.applyThinking")(function* (desired: CliThinking) {
       const applied = yield* Ref.get(thinking);
       yield* Effect.annotateCurrentSpan({
@@ -806,15 +775,15 @@ const startClaudeProcess = Effect.fnUntraced(function* (
         pid,
       });
       const controls = thinkingControls(applied, desired);
-      let acknowledged = controls !== undefined;
-      for (const control of controls ?? []) {
+      let acknowledged = true;
+      for (const control of controls) {
         acknowledged = yield* sendThinkingControl(control);
         if (!acknowledged) break;
       }
       if (acknowledged) yield* Ref.set(thinking, desired);
       yield* Effect.annotateCurrentSpan({
         acknowledged,
-        controls: controls?.length ?? 0,
+        controls: controls.length,
       });
       return acknowledged;
     }),
@@ -824,12 +793,6 @@ const startClaudeProcess = Effect.fnUntraced(function* (
         return JSON.stringify(serving) === JSON.stringify(desired)
           ? yield* Ref.get(alive)
           : yield* changeTools(desired);
-      }),
-    setSystemMessages: (updates) =>
-      Effect.sync(() => {
-        if (Option.isNone(relay) || launch.relay !== "rewrite") return updates.length === 0;
-        relay.value.setSystemMessages(updates);
-        return true;
       }),
     awaitsToolCalls: (toolUseIds) =>
       Effect.gen(function* () {

@@ -9,7 +9,7 @@
 import { homedir } from "node:os";
 import { Config, Effect, Option, Path } from "effect";
 
-/** Value of `PI_CLAUDE_CLI_TRACE` that turns the file sink off. */
+/** Value of `FX_CLAUDE_CLI_TRACE` that turns the file sink off. */
 export const TRACE_DISABLED_VALUE = "off";
 
 /** Trace files older than this are removed when a runtime builds. */
@@ -31,18 +31,18 @@ const stateHome = Config.option(Config.NonEmptyString("XDG_STATE_HOME")).pipe(
   Effect.orElseSucceed(() => Option.none<string>()),
 );
 
-const traceOverride = Config.option(Config.NonEmptyString("PI_CLAUDE_CLI_TRACE")).pipe(
+const traceOverride = Config.option(Config.NonEmptyString("FX_CLAUDE_CLI_TRACE")).pipe(
   Effect.orElseSucceed(() => Option.none<string>()),
 );
 
 /**
- * The default trace directory: `$XDG_STATE_HOME/pi-claude-cli/traces`, or
- * `~/.local/state/pi-claude-cli/traces`.
+ * The default trace directory: `$XDG_STATE_HOME/fx-claude-cli/traces`, or
+ * `~/.local/state/fx-claude-cli/traces`.
  */
 export const defaultTraceDirectory = Effect.gen(function* () {
   const path = yield* Path.Path;
   const state = Option.getOrElse(yield* stateHome, () => path.join(homedir(), ".local", "state"));
-  return path.join(state, "pi-claude-cli", "traces");
+  return path.join(state, "fx-claude-cli", "traces");
 });
 
 /** Directory holding the per-run files created by `trace run`. */
@@ -55,7 +55,7 @@ export const traceRunDirectory = Effect.gen(function* () {
 export const dailyTraceFileName = (timeMillis: number): string =>
   `${new Date(timeMillis).toISOString().slice(0, 10)}.ndjson`;
 
-/** What `PI_CLAUDE_CLI_TRACE` selects: unset is the daily default. */
+/** What `FX_CLAUDE_CLI_TRACE` selects: unset is the daily default. */
 export const resolveTraceTarget = Effect.gen(function* () {
   const path = yield* Path.Path;
   const override = yield* traceOverride;
