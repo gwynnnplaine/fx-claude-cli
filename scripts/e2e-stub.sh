@@ -46,7 +46,7 @@ FIRST_AUTH="$(cd "$MOD_DIR" && node fx-claude-cli.mjs fx-auth "$PORT")" || fail 
 TOKEN="$(node -e 'const t=JSON.parse(process.argv[1]);if(!(t.expires_at>Date.now()/1000))process.exit(1);console.log(t.token)' "$FIRST_AUTH")" ||
   fail "the auth command printed no token with a future expires_at: $FIRST_AUTH"
 [[ "$TOKEN" == "$(cat "$XDG_STATE_HOME/fx-claude-cli/access-token")" ]] || fail "the printed token is not the token file's"
-[[ "$(stat -f %Lp "$XDG_STATE_HOME/fx-claude-cli/access-token" 2>/dev/null || stat -c %a "$XDG_STATE_HOME/fx-claude-cli/access-token")" == 600 ]] ||
+[[ "$(node -p '(require("fs").statSync(process.argv[1]).mode & 0o777).toString(8)' "$XDG_STATE_HOME/fx-claude-cli/access-token")" == 600 ]] ||
   fail "the token file is not owner-only"
 FIRST_PIDS="$(server_pids)"
 [[ -n "$FIRST_PIDS" ]] || fail "the auth command returned, but no server listens on $PORT"
