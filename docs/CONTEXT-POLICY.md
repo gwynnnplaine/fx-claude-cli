@@ -49,7 +49,7 @@ A refusal reaches the client as the API reports it: `stop_reason: "refusal"`. Wh
 
 A stopped or failed process is not reused: a failed, timed-out or aborted episode retires its process in the background, after the client has its answer. A stall is stdout silence for five minutes while a request is attached, counting every line the CLI writes, control traffic included; it ends the request with `504 timeout_error` and kills the CLI without a grace period. A client that closes its connection aborts the episode. Runs write no Claude conversation file. Prompt staging files are removed after the episode that launched the process and the private runtime directory when the server shuts down. SIGKILL cannot run cleanup and may leave its private directory.
 
-Trace files (see the README) are not conversation storage: they record ids, names, sizes, counts and durations only.
+Trace files (see `docs/internals.md`) are not conversation storage: they record ids, names, sizes, counts and durations only.
 
 ## Verification
 

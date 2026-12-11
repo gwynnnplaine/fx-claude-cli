@@ -4,7 +4,7 @@ A local Anthropic Messages API server (loopback only, bearer token) that serves 
 
 It began as a fork of `dmmulroy/pi-claude-cli` (remote `upstream`), a pi provider. The pi provider and every pi type are gone: the Messages API is the domain type end to end, and upstream changes do not merge.
 
-Read [README.md](README.md), [docs/CONTEXT-POLICY.md](docs/CONTEXT-POLICY.md) and [docs/coding-standards.md](docs/coding-standards.md) before changing behavior. [effect-rewrite.md](effect-rewrite.md) is the design record of the Effect core from the pi era: why each Effect primitive was chosen, what was tested, and where the plan was wrong. Its pi-specific parts are history.
+Read [README.md](README.md), [docs/internals.md](docs/internals.md), [docs/CONTEXT-POLICY.md](docs/CONTEXT-POLICY.md) and [docs/coding-standards.md](docs/coding-standards.md) before changing behavior. [effect-rewrite.md](effect-rewrite.md) is the design record of the Effect core from the pi era: why each Effect primitive was chosen, what was tested, and where the plan was wrong. Its pi-specific parts are history.
 
 ## Commands
 
