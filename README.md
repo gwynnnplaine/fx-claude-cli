@@ -23,14 +23,7 @@ It began as a fork of [`dmmulroy/pi-claude-cli`](https://github.com/dmmulroy/pi-
 
 fx-claude-cli installs as an [fx mod](https://github.com/vercel-labs/fx): a folder with a `mod.json` that gives fx a `claude` model connection. You never start the server yourself. Before fx's first model call, it runs the mod's auth command, which starts the server if it is not running and hands fx the access token.
 
-```bash
-claude auth login            # Claude Code 2.1.292 or newer
-git clone https://github.com/gwynnnplaine/fx-claude-cli && cd fx-claude-cli
-vp install && vp run mod     # bundles the server into mod/fx-claude-cli.mjs
-fx mod add --yes ./mod
-```
-
-Mods are an fx experiment. Turn them on, and pick the connection, in `~/.fx/settings.json`:
+Mods are an fx experiment. First turn them on, and pick the connection, in `~/.fx/settings.json`:
 
 ```json
 {
@@ -40,9 +33,18 @@ Mods are an fx experiment. Turn them on, and pick the connection, in `~/.fx/sett
 }
 ```
 
+```bash
+claude auth login            # Claude Code 2.1.292 or newer
+fx mod add https://github.com/gwynnnplaine/fx-claude-cli@mod
+```
+
+The `mod` branch holds the built mod: `mod.json`, the bundled server and the license. CI (`.github/workflows/mod.yml`) commits it there after every change to `main` that passes `vp run ready`. Update with `fx mod update --yes claude-cli`.
+
+To install your own working tree instead: `vp install && vp run mod && fx mod add --yes ./mod`.
+
 Settings win over a mod: if `~/.fx/settings.json` still has a `providers.claude` entry, fx uses that one and ignores the mod's.
 
-After pulling a change, run `vp run mod && fx mod update --yes claude-cli`. Then stop the running server (`kill $(lsof -t -iTCP:7878 -sTCP:LISTEN)`), and fx's next call starts the new one.
+After `fx mod update`, stop the running server (`kill $(lsof -t -iTCP:7878 -sTCP:LISTEN)`), and fx's next call starts the new one.
 
 You need macOS or Linux, Node 22.18+ as `node` on your `PATH`, and `claude` on your `PATH`. Windows is not supported.
 

@@ -1,0 +1,71 @@
+name: mod
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mod-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ready:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: voidzero-dev/setup-vp@v1.22.1
+        with:
+          node-version: "22"
+          cache: true
+      - run: vp run ready
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mod
+          path: |
+            mod/mod.json
+            mod/fx-claude-cli.mjs
+          if-no-files-found: error
+
+  publish:
+    needs: ready
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: mod-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: mod
+          path: ${{ runner.temp }}/mod
+      - name: Commit the mod to the mod branch
+        env:
+          PUBLISH: ${{ runner.temp }}/publish
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin mod >/dev/null; then
+            git fetch origin mod
+            git worktree add -B mod "$PUBLISH" origin/mod
+          else
+            git worktree add --orphan -b mod "$PUBLISH"
+          fi
+          find "$PUBLISH" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp "${{ runner.temp }}/mod/mod.json" "${{ runner.temp }}/mod/fx-claude-cli.mjs" LICENSE "$PUBLISH/"
+          cd "$PUBLISH"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "The mod is unchanged."
+            exit 0
+          fi
+          git commit -q -m "mod: build of ${GITHUB_SHA::7}" -m "From ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}"
+          git push origin mod

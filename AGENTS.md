@@ -21,6 +21,8 @@ vp run ready              # all of the above
 node scripts/scenarios.ts --live   # spends subscription tokens
 ```
 
+CI (`.github/workflows/mod.yml`) runs `vp run ready` on every push and pull request; on `main` it then commits `mod/mod.json`, the bundle and `LICENSE` to the `mod` branch, which is what `fx mod add https://github.com/gwynnnplaine/fx-claude-cli@mod` installs. Never commit to `mod` by hand.
+
 Coverage floors: 92% lines/functions/statements, 85% branches, over the pure modules listed under `test.coverage` in `vite.config.ts`. The services have no unit tests; `test:scenarios` is their gate.
 
 ## Traces are the feedback loop
