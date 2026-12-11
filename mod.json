@@ -1,0 +1,24 @@
+{
+  "name": "claude-cli",
+  "version": "0.12.0",
+  "description": "Claude models on your Claude subscription, served by the official claude CLI. The auth command starts the local server when it is not running.",
+  "providers": {
+    "claude": {
+      "protocol": "anthropic-messages",
+      "base_url": "http://127.0.0.1:7878/v1",
+      "auth": { "type": "command", "command": ["node", "fx-claude-cli.mjs", "fx-auth", "7878"] },
+      "fetch_models": true,
+      "model_defaults": {
+        "context_window": 200000,
+        "max_output_tokens": 32000,
+        "supports_tool_use": true,
+        "supports_vision": true,
+        "reasoning_efforts": {
+          "low": { "output_config": { "effort": "low" } },
+          "medium": { "output_config": { "effort": "medium" } },
+          "high": { "output_config": { "effort": "high" } }
+        }
+      }
+    }
+  }
+}
