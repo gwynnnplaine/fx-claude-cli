@@ -4,3 +4,5 @@ coverage/
 *.tsbuildinfo
 .claude/settings.local.json
 .bench/
+mod/*.mjs
+mod/*.map

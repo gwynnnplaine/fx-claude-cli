@@ -1,48 +1,67 @@
 #!/usr/bin/env bash
-# End-to-end smoke through the real server over HTTP, with the deterministic
-# Claude CLI stub: no credentials or model calls needed.
+# End-to-end smoke through the bundled fx mod over HTTP, with the
+# deterministic Claude CLI stub: no credentials or model calls needed.
 #
-# Exercises: the server's start, the Messages API over HTTP (streamed and
-# not), a CLI process spawn, stream-json parsing, and the client's thinking
-# settings reaching the CLI as flags.
+# Exercises what fx does: run the mod's auth command, which starts the
+# server and prints the token; then the Messages API over HTTP (streamed
+# and not) with that token, a CLI process spawn, stream-json parsing, and
+# the client's thinking settings reaching the CLI as flags. Also: a request
+# without the token is refused, and a second auth run reuses the server.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 STUB_DIR="$(mktemp -d)"
 WORK_DIR="$(mktemp -d)"
-SERVER_PID=""
+PORT="$(node -e 'const s=require("net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
+BASE_URL="http://127.0.0.1:$PORT/v1"
+server_pids() { lsof -nP -t -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true; }
 cleanup() {
-  [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null && wait "$SERVER_PID" 2>/dev/null
+  local pids
+  pids="$(server_pids)"
+  if [[ -n "$pids" ]]; then
+    kill $pids 2>/dev/null
+    for _ in $(seq 1 50); do kill -0 $pids 2>/dev/null || break; sleep 0.1; done
+  fi
   rm -rf "$STUB_DIR" "$WORK_DIR"
 }
 trap cleanup EXIT
 
+# Run the mod from a copy outside the repo, as fx installs it, so a bundle
+# that still imports a package from node_modules fails here.
+MOD_DIR="$WORK_DIR/mod"
+cp -R "$REPO/mod" "$MOD_DIR"
 cp "$REPO/tests/e2e/claude-stub.cjs" "$STUB_DIR/claude"
 chmod +x "$STUB_DIR/claude"
 
-# The server traces by default; keep this run's records out of the user's
-# own trace directory.
+# The token file, the server log and the traces all go under the state
+# directory; keep this run's out of the user's own.
 export XDG_STATE_HOME="$WORK_DIR/state"
 export CLAUDE_STUB_ARGV_FILE="$WORK_DIR/argv.jsonl"
+export PATH="$STUB_DIR:$PATH"
+SERVER_LOG="$XDG_STATE_HOME/fx-claude-cli/server.log"
 
-PATH="$STUB_DIR:$PATH" node "$REPO/src/main.ts" 0 2>"$WORK_DIR/server.log" &
-SERVER_PID=$!
-BASE_URL=""
-for _ in $(seq 1 100); do
-  BASE_URL="$(grep -o 'http://127.0.0.1:[0-9]*/v1' "$WORK_DIR/server.log" || true)"
-  [[ -n "$BASE_URL" ]] && break
-  sleep 0.1
-done
-if [[ -z "$BASE_URL" ]]; then
-  echo "e2e FAILED: the server did not start" >&2
-  cat "$WORK_DIR/server.log" >&2
-  exit 1
-fi
+fail() { echo "e2e FAILED: $1" >&2; cat "$SERVER_LOG" >&2 2>/dev/null || true; exit 1; }
+
+FIRST_AUTH="$(cd "$MOD_DIR" && node fx-claude-cli.mjs fx-auth "$PORT")" || fail "the auth command failed"
+TOKEN="$(node -e 'const t=JSON.parse(process.argv[1]);if(!(t.expires_at>Date.now()/1000))process.exit(1);console.log(t.token)' "$FIRST_AUTH")" ||
+  fail "the auth command printed no token with a future expires_at: $FIRST_AUTH"
+[[ "$TOKEN" == "$(cat "$XDG_STATE_HOME/fx-claude-cli/access-token")" ]] || fail "the printed token is not the token file's"
+[[ "$(stat -f %Lp "$XDG_STATE_HOME/fx-claude-cli/access-token" 2>/dev/null || stat -c %a "$XDG_STATE_HOME/fx-claude-cli/access-token")" == 600 ]] ||
+  fail "the token file is not owner-only"
+FIRST_PIDS="$(server_pids)"
+[[ -n "$FIRST_PIDS" ]] || fail "the auth command returned, but no server listens on $PORT"
+SECOND_AUTH="$(cd "$MOD_DIR" && node fx-claude-cli.mjs fx-auth "$PORT")" || fail "the second auth command failed"
+grep -q "\"token\":\"$TOKEN\"" <<<"$SECOND_AUTH" || fail "the second auth run printed another token"
+[[ "$(server_pids)" == "$FIRST_PIDS" ]] || fail "the second auth run started another server"
+
+UNAUTHORIZED="$(curl -sS --max-time 10 -w ' %{http_code}' "$BASE_URL/models")"
+grep -q '"authentication_error"' <<<"$UNAUTHORIZED" && grep -q ' 401$' <<<"$UNAUTHORIZED" ||
+  fail "a request without the token was not refused with 401: $UNAUTHORIZED"
 
 # One request per conversation: a distinct system prompt each, so no
 # process is reused and every request launches with its own flags.
 ask() {
-  curl -sS --max-time 60 "$BASE_URL/messages" -H 'content-type: application/json' -d "$1"
+  curl -sS --max-time 60 "$BASE_URL/messages" -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' -d "$1"
 }
 body() {
   printf '{"model":"claude-haiku-4-5","max_tokens":1024,"system":"%s","messages":[{"role":"user","content":"magic word"}]%s}' "$1" "$2"
@@ -61,7 +80,6 @@ echo "--- whole ---"; echo "$WHOLE"
 echo "--- thinking argv ---"; echo "off:  $OFF_ARGV"; echo "high: $HIGH_ARGV"
 echo "---------------------"
 
-fail() { echo "e2e FAILED: $1" >&2; cat "$WORK_DIR/server.log" >&2; exit 1; }
 grep -q 'event: message_stop' <<<"$STREAMED" && grep -q 'PORT-OK' <<<"$STREAMED" ||
   fail "expected a streamed reply with PORT-OK"
 grep -q '"stop_reason":"end_turn"' <<<"$WHOLE" && grep -q 'PORT-OK' <<<"$WHOLE" ||

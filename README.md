@@ -21,42 +21,46 @@ It began as a fork of [`dmmulroy/pi-claude-cli`](https://github.com/dmmulroy/pi-
 
 ## Quick start
 
+fx-claude-cli installs as an [fx mod](https://github.com/vercel-labs/fx): a folder with a `mod.json` that gives fx a `claude` model connection. You never start the server yourself. Before fx's first model call, it runs the mod's auth command, which starts the server if it is not running and hands fx the access token.
+
 ```bash
 claude auth login            # Claude Code 2.1.292 or newer
 git clone https://github.com/gwynnnplaine/fx-claude-cli && cd fx-claude-cli
-vp install
-node src/main.ts             # or: node src/main.ts 8000
+vp install && vp run mod     # bundles the server into mod/fx-claude-cli.mjs
+fx mod add --yes ./mod
 ```
 
-Then point fx at it in `~/.fx/settings.json`:
+Mods are an fx experiment. Turn them on, and pick the connection, in `~/.fx/settings.json`:
 
 ```json
 {
+  "experimental": { "mods": true },
   "provider": "claude",
-  "providers": {
-    "claude": {
-      "protocol": "anthropic-messages",
-      "base_url": "http://127.0.0.1:7878/v1",
-      "auth": { "type": "none" },
-      "fetch_models": true,
-      "model_defaults": {
-        "context_window": 200000,
-        "max_output_tokens": 32000,
-        "supports_tool_use": true,
-        "supports_vision": true,
-        "reasoning_efforts": {
-          "low": { "output_config": { "effort": "low" } },
-          "medium": { "output_config": { "effort": "medium" } },
-          "high": { "output_config": { "effort": "high" } }
-        }
-      }
-    }
-  },
   "models": { "claude": "claude-sonnet-5" }
 }
 ```
 
-You need macOS or Linux, Node 22.18+, and `claude` on your `PATH`. Windows is not supported. The server asks for no key and listens on loopback only.
+Settings win over a mod: if `~/.fx/settings.json` still has a `providers.claude` entry, fx uses that one and ignores the mod's.
+
+After pulling a change, run `vp run mod && fx mod update --yes claude-cli`. Then stop the running server (`kill $(lsof -t -iTCP:7878 -sTCP:LISTEN)`), and fx's next call starts the new one.
+
+You need macOS or Linux, Node 22.18+ as `node` on your `PATH`, and `claude` on your `PATH`. Windows is not supported.
+
+### How fx starts the server
+
+[`mod/mod.json`](mod/mod.json) declares the connection: `anthropic-messages` at `http://127.0.0.1:7878/v1`, with `"auth": {"type": "command"}` running `node fx-claude-cli.mjs fx-auth 7878` in the mod folder (`src/fx-auth.ts`). That command:
+
+1. reads the access token from `$XDG_STATE_HOME/fx-claude-cli/access-token` (default `~/.local/state/...`), and creates it (mode 0600) on first use;
+2. if nothing listens on the port, starts `node fx-claude-cli.mjs 7878` in its own session, logging to `server.log` beside the token, and waits up to 15 s for it to listen;
+3. prints `{"token": ..., "expires_at": now + 5 min}`.
+
+The server refuses any request without `Authorization: Bearer <token>` (`401 authentication_error`). So only processes that can read your token file can spend the subscription through it. That rules out other users, and web pages posting to loopback.
+
+The short expiry keeps the server alive: fx runs the command again every few minutes, and a server that died since is started again. A 401 also makes fx run it at once. The server keeps running after fx exits. Its idle cost is one Node process, since parked Claude processes end after an hour.
+
+### Without the mod
+
+`node src/main.ts [port]` runs the server from source in the foreground (default 7878), with the same token. A client other than fx sends `Authorization: Bearer $(cat ~/.local/state/fx-claude-cli/access-token)`.
 
 ## The server
 
@@ -66,7 +70,7 @@ You need macOS or Linux, Node 22.18+, and `claude` on your `PATH`. Windows is no
 | `GET /v1/models`    | your account's models, as `claude` reports them (asked once, then kept until restart) |
 | anything else       | `404 not_found_error`                                                                 |
 
-Failures are the API's own: the status, `{"type":"error","error":{type,message}}`, and `x-should-retry: false` where a retry cannot help. A failure after the stream has started is an SSE `error` event. Each request is one log line on stderr.
+Every route needs the access token; without it the answer is `401 authentication_error`. Failures are the API's own: the status, `{"type":"error","error":{type,message}}`, and `x-should-retry: false` where a retry cannot help. A failure after the stream has started is an SSE `error` event. Each request is one log line on stderr.
 
 The request is decoded once (`src/messages.ts`). What the server does not support is refused with `400 invalid_request_error` rather than ignored: an assistant prefill, or a `tool_result` that answers no `tool_use` of the message before it. `max_tokens` is read and not used: the CLI sets the output limit of its own requests.
 

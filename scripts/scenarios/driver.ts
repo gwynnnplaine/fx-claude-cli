@@ -205,7 +205,11 @@ const scenarioSession = Effect.fn("ScenarioDriver.session")(function* (
     try {
       const response = await fetch(`${url}/messages`, {
         method: "POST",
-        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+        headers: {
+          "content-type": "application/json",
+          "anthropic-version": "2023-06-01",
+          authorization: `Bearer ${scenarioAccess.token}`,
+        },
         signal:
           options.signal === undefined
             ? hangUp.signal
@@ -962,10 +966,15 @@ const stagedPromptDirectory = Effect.gen(function* () {
 
 const noModels = { list: async () => [] };
 
+/** The token the scenario client sends; the token file is not read in scenarios. */
+const scenarioAccess = { token: "scenario-token", file: "the scenario driver" };
+
 /** A runtime and a server on a free port over it; both end with the scope. */
 const serve = (runtime: ProviderRuntime) =>
   Effect.acquireRelease(
-    Effect.promise(() => startMessagesServer(0, runtime, noModels, () => undefined)),
+    Effect.promise(() =>
+      startMessagesServer(0, runtime, noModels, () => undefined, scenarioAccess),
+    ),
     (server) => Effect.promise(() => server.close().then(() => runtime.dispose())),
   );
 
@@ -983,7 +992,7 @@ const shutdownScenario = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const runtime = startProviderRuntime();
   const server = yield* Effect.promise(() =>
-    startMessagesServer(0, runtime, noModels, () => undefined),
+    startMessagesServer(0, runtime, noModels, () => undefined, scenarioAccess),
   );
   yield* Ref.set(scenarioBaseUrl, server.baseUrl);
   const session = yield* scenarioSession(scenarioBaseUrl);

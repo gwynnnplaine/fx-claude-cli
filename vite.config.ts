@@ -32,6 +32,7 @@ export default defineConfig({
       // The modules unit tests cover: the ones that stay pure. The Effect
       // services are gated by `vp run test:scenarios` instead.
       include: [
+        "src/access-token.ts",
         "src/account-models.ts",
         "src/api-error.ts",
         "src/canonical-json.ts",
@@ -46,6 +47,16 @@ export default defineConfig({
         "src/usage-credits.ts",
       ],
       thresholds: { lines: 92, functions: 92, branches: 85, statements: 92 },
+    },
+  },
+  pack: {
+    entry: { "fx-claude-cli": "src/main.ts" },
+    outDir: "mod",
+    clean: false,
+    dts: false,
+    deps: {
+      alwaysBundle: [/^effect(\/|$)/, /^@effect\/platform-node-shared(\/|$)/],
+      onlyBundle: ["effect", "@effect/platform-node-shared"],
     },
   },
   run: {

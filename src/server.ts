@@ -12,14 +12,18 @@
  * status and JSON body, as the API answers one; once events flow, a failure
  * is an `error` event, as the API sends one mid-stream.
  *
- * The server listens on 127.0.0.1 only and asks for no key: any local
- * process can spend the subscription through it, as it can through `claude`.
+ * The server listens on 127.0.0.1 only, and every route asks for the access
+ * token (`src/access-token.ts`) as `Authorization: Bearer <token>`. Without
+ * it, another local process or a web page posting to loopback could spend
+ * the subscription; with it, only a process that can read the owner-only
+ * token file can.
  */
 
 import { randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { Result } from "effect";
+import { isAuthorized } from "./access-token.ts";
 import type { AccountModel } from "./account-models.ts";
 import type { ApiError } from "./api-error.ts";
 import { decodeMessagesCall } from "./messages.ts";
@@ -28,6 +32,12 @@ import type { ProviderRuntime } from "./provider-runtime.ts";
 /** The models the server lists; a request may name any model the CLI takes. */
 export interface ModelCatalogue {
   readonly list: () => Promise<ReadonlyArray<AccountModel>>;
+}
+
+/** The token every request must carry, and the file it came from, which the 401 names. */
+export interface Access {
+  readonly token: string;
+  readonly file: string;
 }
 
 /** A running server. */
@@ -169,6 +179,7 @@ export function startMessagesServer(
   runtime: ProviderRuntime,
   catalogue: ModelCatalogue,
   log: (line: string) => void,
+  access: Access,
 ): Promise<MessagesServer> {
   const sockets = new Set<Socket>();
   const server = http.createServer((request, response) => {
@@ -196,8 +207,20 @@ export function startMessagesServer(
     });
 
     const path = (request.url ?? "").split("?")[0];
-    const served =
-      request.method === "POST" && path === "/v1/messages"
+    const served = !isAuthorized(request.headers.authorization, access.token)
+      ? Promise.resolve(
+          reply(
+            401,
+            errorBody(
+              {
+                type: "authentication_error",
+                message: `${request.method} ${path} needs Authorization: Bearer <token>, with the token in ${access.file}. fx sends it through the claude-cli mod's auth command.`,
+              },
+              requestId,
+            ),
+          ),
+        )
+      : request.method === "POST" && path === "/v1/messages"
         ? serveMessages(request, response, requestId, runtime, reply, note)
         : request.method === "GET" && path === "/v1/models"
           ? catalogue.list().then((models) =>

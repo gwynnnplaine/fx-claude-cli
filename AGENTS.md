@@ -1,6 +1,6 @@
 # fx-claude-cli
 
-A local Anthropic Messages API server (`node src/main.ts`, loopback only) that serves each request through the official Claude Code CLI, so [fx](https://fx.sh) can use a Claude subscription. No build step: Node runs the TypeScript directly.
+A local Anthropic Messages API server (loopback only, bearer token) that serves each request through the official Claude Code CLI, so [fx](https://fx.sh) can use a Claude subscription. It ships as an fx mod (`mod/`): `mod.json` declares the connection, and its auth command starts the server. In development Node runs the TypeScript directly (`node src/main.ts`). The mod runs one bundle, `mod/fx-claude-cli.mjs`, built by `vp run mod` with every dependency inside, since `fx mod add` installs no packages.
 
 It began as a fork of `dmmulroy/pi-claude-cli` (remote `upstream`), a pi provider. The pi provider and every pi type are gone: the Messages API is the domain type end to end, and upstream changes do not merge.
 
@@ -15,7 +15,8 @@ vp check --fix            # format and apply lint fixes
 vp test                   # unit tests
 vp run test:coverage      # unit tests of the pure modules, with coverage floors
 vp run test:scenarios     # the gate for the Effect services: the real server, a stub CLI, trace assertions
-vp run test:e2e           # the server over curl, stub CLI
+vp run mod                # bundle the server into mod/fx-claude-cli.mjs
+vp run test:e2e           # the bundled mod from a copy outside the repo: auth command, 401, curl, stub CLI
 vp run ready              # all of the above
 node scripts/scenarios.ts --live   # spends subscription tokens
 ```
@@ -40,8 +41,10 @@ node scripts/scenarios.ts --keep warm-turn    # one scenario; keeps its trace fi
 
 ## Architecture
 
-- `src/main.ts`: the command. Port, the model list for `GET /v1/models` (probed once, kept once non-empty), SIGINT/SIGTERM.
-- `src/server.ts`: the HTTP boundary. Body limit, JSON, `decodeMessagesCall`, SSE framing (headers on the first event), error bodies and `x-should-retry`, one log line per request. A closed connection aborts the episode.
+- `src/main.ts`: the one entry, decoded into `Serve [port]` or `FxAuth <port>`. Serving: the access token, the model list for `GET /v1/models` (probed once, kept once non-empty), SIGINT/SIGTERM.
+- `src/fx-auth.ts`: fx's auth command (`mod/mod.json`). Starts the server detached when nothing listens on the port, then prints the token with a 5-minute `expires_at`, so fx reruns it and revives a dead server.
+- `src/access-token.ts`: the per-user bearer token in `$XDG_STATE_HOME/fx-claude-cli/access-token` (0600), shared by the server and the auth command; `isAuthorized` compares in constant time.
+- `src/server.ts`: the HTTP boundary. Access token (401 first), body limit, JSON, `decodeMessagesCall`, SSE framing (headers on the first event), error bodies and `x-should-retry`, one log line per request. A closed connection aborts the episode.
 - `src/messages.ts`: the Messages API request, decoded once into `MessagesCall` (model, system, messages, tools, thinking, conversation key, reply form). What the server cannot serve is refused here with a 400. Pure.
 - `src/provider-runtime.ts`: the `ManagedRuntime`, one per server. A request is one fiber; the client's abort interrupts it; its single exit becomes exactly one `EpisodeOutcome`: `Completed`, `Failed` (an `ApiError`) or `Aborted`. A layer build failure or a defect is a 500.
 - `src/episode.ts`: one request. Take or launch a process, stream, hand tool calls to the client, park or retire.
@@ -73,7 +76,7 @@ node scripts/scenarios.ts --keep warm-turn    # one scenario; keeps its trace fi
 5. CLI sessions do not persist. No transcript, no resume. Trace files are not a transcript: they hold ids, names, sizes, counts and durations, never prompt text, tool arguments or tool results (unless `FX_CLAUDE_CLI_TRACE_WIRE=raw` is set on purpose).
 6. Preserve host/managed guards and official subscription authentication. Never extract OAuth tokens. Never forward a variable of `SUBSCRIPTION_OVERRIDE_ENV_VARS` (`src/subscription-env.ts`: API keys and tokens, `ANTHROPIC_BASE_URL`, other model providers' switches) to the CLI; the only base URL it gets is its own relay's. A model call charged to usage credits ends the episode unless the user allowed it.
 7. Every failure reaches the client as the API reports one (`src/api-error.ts`): before the stream starts as a status and error body, after it as an SSE `error` event. Only `src/server.ts` writes the response.
-8. The server listens on loopback only and asks for no key.
+8. The server listens on loopback only and refuses every request without the access token. The mod's `base_url` port and its `fx-auth` port are the same number; change both together.
 
 ## Conventions
 
@@ -90,4 +93,4 @@ node scripts/scenarios.ts --keep warm-turn    # one scenario; keeps its trace fi
 
 ## Running a change
 
-`node src/main.ts [port]` runs the working tree (default port 7878). Restart it to pick up a change, and after `claude update` to list newer models.
+`node src/main.ts [port]` runs the working tree (default port 7878). Stop any mod-started server on that port first (`lsof -t -iTCP:7878 -sTCP:LISTEN`), or fx's auth command keeps reviving it. To try a change in fx itself: `vp run mod && fx mod update --yes claude-cli`, then stop the server. Restart after `claude update` to list newer models.
