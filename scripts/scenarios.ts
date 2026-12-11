@@ -330,6 +330,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
       [...span("ClaudeProcess"), "--status", "ok", ...count(1)],
       [...span("ClaudeProcessPool.park"), "--max-count", "0"],
     ],
+    { env: { CLAUDE_STUB_SILENT: "1" } },
   ),
   scenario(
     "already-aborted",

@@ -16,7 +16,18 @@
  * that is not inside a tool call.
  */
 
-import { Clock, Context, Duration, Effect, FiberHandle, HashMap, Layer, Option, Ref } from "effect";
+import {
+  Clock,
+  Context,
+  Duration,
+  Effect,
+  FiberHandle,
+  FiberSet,
+  HashMap,
+  Layer,
+  Option,
+  Ref,
+} from "effect";
 import { ClaudeCli, claudeCliLayer } from "./claude-cli.ts";
 import {
   type ClaudeProcessLaunch,
@@ -70,7 +81,10 @@ export interface IClaudeProcessPool {
    * the client must not wait that long for an error.
    */
   readonly retireInBackground: (process: IClaudeProcess, cause: RetireCause) => Effect.Effect<void>;
-  /** Retire every parked process and wait for them to be gone. */
+  /**
+   * Retire every parked process, and wait for them and for every retire
+   * already running in the background to be done.
+   */
   readonly retireAll: (cause: RetireCause) => Effect.Effect<void>;
 }
 
@@ -119,8 +133,11 @@ export const makeClaudeProcessPool = Effect.gen(function* () {
   const livePids = new Set<number>();
   yield* killOnProcessExit(livePids);
 
+  /** Retires running in the background; `retireAll` waits for them. */
+  const retiring = yield* FiberSet.make<void>();
+
   const retireInBackground = (process: IClaudeProcess, cause: RetireCause) =>
-    Effect.asVoid(Effect.forkIn(process.retire(cause), runtimeScope));
+    Effect.asVoid(FiberSet.run(retiring, process.retire(cause)));
 
   /** Drop the session's entry, but only while it still holds this process. */
   const forget = (conversation: string, process: IClaudeProcess) =>
@@ -256,6 +273,7 @@ export const makeClaudeProcessPool = Effect.gen(function* () {
         concurrency: "unbounded",
         discard: true,
       });
+      yield* FiberSet.awaitEmpty(retiring);
     }),
   });
 });

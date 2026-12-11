@@ -44,7 +44,11 @@ export interface Access {
 export interface MessagesServer {
   /** The base URL a client configures, `/v1` included. */
   readonly baseUrl: string;
-  /** Stop accepting requests and end the ones in flight. */
+  /**
+   * Stop accepting requests, hang up on the ones in flight (which aborts
+   * their episodes), and resolve once every request has settled, so an
+   * episode that already sent `message_stop` finishes its work first.
+   */
   readonly close: () => Promise<void>;
 }
 
@@ -182,6 +186,7 @@ export function startMessagesServer(
   access: Access,
 ): Promise<MessagesServer> {
   const sockets = new Set<Socket>();
+  const inFlight = new Set<Promise<void>>();
   const server = http.createServer((request, response) => {
     const requestId = `req_${randomUUID().replaceAll("-", "")}`;
     const startedAt = Date.now();
@@ -248,7 +253,7 @@ export function startMessagesServer(
                 ),
               ),
             );
-    served.catch((cause: unknown) => {
+    const settled = served.catch((cause: unknown) => {
       const message = cause instanceof Error ? cause.message : String(cause);
       note({ error: message });
       reply(
@@ -259,6 +264,8 @@ export function startMessagesServer(
         ),
       );
     });
+    inFlight.add(settled);
+    void settled.then(() => inFlight.delete(settled));
   });
   server.on("connection", (socket) => {
     sockets.add(socket);
@@ -272,11 +279,11 @@ export function startMessagesServer(
       const { port: chosen } = server.address() as AddressInfo;
       resolve({
         baseUrl: `http://127.0.0.1:${chosen}/v1`,
-        close: () =>
-          new Promise((closed) => {
-            for (const socket of sockets) socket.destroy();
-            server.close(() => closed());
-          }),
+        close: async () => {
+          const listening = new Promise<void>((closed) => server.close(() => closed()));
+          for (const socket of sockets) socket.destroy();
+          await Promise.all([listening, ...inFlight]);
+        },
       });
     });
   });

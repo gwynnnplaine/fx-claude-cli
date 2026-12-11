@@ -59,6 +59,8 @@
  *                           false`) with a model turn, as a CLI that does
  *                           not know the field would
  *   CLAUDE_STUB_REFUSE_CONTROL=1  refuse thinking control requests
+ *   CLAUDE_STUB_SILENT=1    read stdin and answer nothing, as a CLI still
+ *                           starting up; closing stdin still ends it
  *   CLAUDE_STUB_IGNORE_TOOLS_CHANGED=1  acknowledge a tools/list_changed
  *                           notification without listing the tools again,
  *                           as Claude Code 2.1.263 does
@@ -642,6 +644,7 @@ let heldConfirmationPending = false;
 
 let buf = "";
 process.stdin.on("data", (chunk) => {
+  if (process.env.CLAUDE_STUB_SILENT === "1") return;
   buf += chunk.toString();
   let nl;
   while ((nl = buf.indexOf("\n")) >= 0) {

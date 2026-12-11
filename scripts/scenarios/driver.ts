@@ -22,6 +22,7 @@ import {
   Option,
   Path,
   Ref,
+  Schedule,
   Schema,
   type Scope,
 } from "effect";
@@ -620,14 +621,20 @@ const scenarios: Record<
 
   "abort-during-launch": (session) =>
     Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const argvFile = process.env.CLAUDE_STUB_ARGV_FILE ?? "";
       const controller = new AbortController();
-      yield* Effect.sleep("30 millis").pipe(
+      yield* fs.exists(argvFile).pipe(
+        Effect.repeat({
+          until: (isStarted) => isStarted,
+          schedule: Schedule.spaced("20 millis"),
+        }),
+        Effect.timeout("10 seconds"),
         Effect.andThen(Effect.sync(() => controller.abort())),
         Effect.forkChild,
       );
       const answer = yield* session.say("hello", { signal: controller.signal });
       yield* expect(answer._tag === "Aborted", `expected an abort, got ${describe(answer)}`);
-      yield* Effect.sleep("400 millis");
     }),
 
   "already-aborted": (session) =>
